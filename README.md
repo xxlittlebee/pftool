@@ -6,13 +6,13 @@
 
 - **项目主页**：https://github.com/xxlittlebee/pftool
 - **作者**：iceshell
-- **版本**：v1.1.0（发布日期：2026-12-25）
+- **版本**：v1.1.1（发布日期：2026-12-25）
 - **开源协议**：[MIT License](LICENSE)
 
 ## 直接下载（免编译）
 
 - 最新正式版 Release：https://github.com/xxlittlebee/pftool/releases/latest
-- `pftool-1.1.0.exe` 直链：https://github.com/xxlittlebee/pftool/releases/download/v1.1.0/pftool-1.1.0.exe
+- `pftool-1.1.1.exe` 直链：https://github.com/xxlittlebee/pftool/releases/download/v1.1.1/pftool-1.1.1.exe
 
 ## 系统支持与运行环境
 
@@ -26,7 +26,7 @@
 1. **精简到六个常用文件夹**：桌面（Desktop）、文档（Documents）、下载（Downloads）、图片（Pictures）、音乐（Music）、视频（Videos），不再出现 IE 缓存、Cookies 等历史遗留项目。
 2. **默认目标目录直观好找**：自动挑选剩余可用空间最大的非系统固定盘，在其根目录下建立 `<盘符>:\UserData`（例如 `D:\UserData`）。只需在上方一个「目标根目录」框中填写或浏览选择；下方以双列三行紧凑卡片显示各文件夹当前系统路径，迁移后的目标即为该根目录下的标准英文名子文件夹（`Desktop`、`Documents` 等），点击开始转移时会在确认弹窗中逐项列出完整目标路径供核对。
 3. **两种工作模式**：勾选「转移现有文件」时会真正搬移数据；取消勾选则**只修改系统指向**、原位置文件保持不动。当某行目标与当前位置相同时，会标记「位置相同」并自动跳过。
-4. **一键恢复 Windows 默认**：使用官方 `KF_FLAG_DEFAULT_PATH` 读取系统默认路径并恢复所选文件夹（可选择是否把文件一并搬回）。
+4. **填入 Windows 默认位置（两步安全改回）**：点击「恢复 Windows 默认」只把上方目标根目录改为当前用户目录（`%USERPROFILE%`，如 `C:\Users\<你>`），下方勾选卡片的目标地址框同步变为 `Desktop`、`Documents` 等系统默认位置（此步不修改系统、不搬动文件）；核对无误后点击「开始转移所选」，走与正常迁移一致的整批预检与安全搬移流程统一改回。
 5. **独立「重启资源管理器」按钮**：关闭并重新拉起 `explorer.exe`，带二次确认，不强制注销系统。
 6. **现代化纯 Rust 自绘界面**：与窗口融为一体的自定义标题栏、无缝圆角卡片、像素级对齐的双列地址框、深色滚动日志面板、自适应剩余高度的日志区、创建即居中（无先闪到左上角再移动的过程），右上角 `ⓘ` 按钮可查看「关于」信息（作者、协议、项目主页链接、发布日期）。
 

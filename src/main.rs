@@ -38,7 +38,6 @@ enum BgEvent {
 #[derive(Clone, Copy, PartialEq)]
 enum ConfirmKind {
     Transfer,
-    Restore,
     RestartExplorer,
 }
 
@@ -172,11 +171,11 @@ impl PftApp {
             .collect()
     }
 
-    fn start_worker(&mut self, is_restore: bool) {
+    fn start_worker(&mut self) {
         if self.running {
             return;
         }
-        if !is_restore && self.base_root.trim().is_empty() {
+        if self.base_root.trim().is_empty() {
             self.push_log("目标根目录为空，请先填写或点击「浏览…」选择目标根目录。", AMBER);
             return;
         }
@@ -187,7 +186,7 @@ impl PftApp {
         }
         self.running = true;
         self.progress = 0.0;
-        self.status_text = if is_restore { "正在恢复默认位置…".into() } else { "正在安全转移…".into() };
+        self.status_text = "正在安全转移…".into();
         self.push_log("────────────────────────────────────────", TEXT_MUTED);
         self.push_log(self.status_text.clone(), ACCENT);
 
@@ -200,24 +199,22 @@ impl PftApp {
 
         thread::spawn(move || {
             core::init_com();
-            if !is_restore {
-                let mut preflight_errs = Vec::new();
-                for (s, t) in specs.iter().zip(targets.iter()) {
-                    if let Err(e) = core::preflight(s, t, move_files) {
-                        let msg = format!("[预检拦截] {}：{}", s.label, e);
-                        let _ = tx.send(BgEvent::Log(msg.clone(), RED));
-                        preflight_errs.push(msg);
-                    }
+            let mut preflight_errs = Vec::new();
+            for (s, t) in specs.iter().zip(targets.iter()) {
+                if let Err(e) = core::preflight(s, t, move_files) {
+                    let msg = format!("[预检拦截] {}：{}", s.label, e);
+                    let _ = tx.send(BgEvent::Log(msg.clone(), RED));
+                    preflight_errs.push(msg);
                 }
-                if !preflight_errs.is_empty() {
-                    let _ = tx.send(BgEvent::Done {
-                        ok: 0,
-                        fail: preflight_errs.len(),
-                        summary: format!("预检未通过，未做任何修改：\n\n{}", preflight_errs.join("\n")),
-                    });
-                    ctx.request_repaint();
-                    return;
-                }
+            }
+            if !preflight_errs.is_empty() {
+                let _ = tx.send(BgEvent::Done {
+                    ok: 0,
+                    fail: preflight_errs.len(),
+                    summary: format!("预检未通过，未做任何修改：\n\n{}", preflight_errs.join("\n")),
+                });
+                ctx.request_repaint();
+                return;
             }
 
             let total = specs.len();
@@ -225,19 +222,7 @@ impl PftApp {
             let mut fail = 0usize;
             let mut lines = Vec::new();
             for (idx, (s, t)) in specs.iter().zip(targets.iter()).enumerate() {
-                let dst = if is_restore {
-                    match core::default_windows_path(s) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            fail += 1;
-                            lines.push(format!("{}：读取系统默认位置失败（{}）", s.label, e));
-                            let _ = tx.send(BgEvent::Log(lines.last().unwrap().clone(), RED));
-                            continue;
-                        }
-                    }
-                } else {
-                    t.clone()
-                };
+                let dst = t.clone();
                 let tx_log = tx.clone();
                 let ctx_log = ctx.clone();
                 let label = s.label;
@@ -606,8 +591,14 @@ impl eframe::App for PftApp {
                             if ui.add_enabled(!self.running && !self.base_root.trim().is_empty(), main_btn).on_hover_text("执行完整预检，预检有任何问题都不会动文件").clicked() {
                                 self.confirm = Some(ConfirmKind::Transfer);
                             }
-                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(12.5).color(TEXT_DARK)).min_size(egui::vec2(132.0, 36.0)).rounding(9.0)).clicked() {
-                                self.confirm = Some(ConfirmKind::Restore);
+                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(12.5).color(TEXT_DARK)).min_size(egui::vec2(132.0, 36.0)).rounding(9.0)).on_hover_text("只把下方勾选行的地址框改为 Windows 默认位置，暂不执行；确认后点右侧「开始转移所选」统一改回").clicked() {
+                                if let Ok(d0) = core::default_windows_path(&self.specs[0]) {
+                                    if let Some(parent) = d0.parent() {
+                                        self.base_root = parent.to_string_lossy().to_string();
+                                        self.root_touched = true;
+                                        self.push_log(format!("已把默认位置填入下方地址框（目标根目录 {}），尚未做任何修改；确认后点击「开始转移所选」执行改回。", self.base_root), ACCENT);
+                                    }
+                                }
                             }
                             if ui.add_enabled(!self.running, egui::Button::new(RichText::new("重启资源管理器").size(12.0).color(AMBER)).min_size(egui::vec2(110.0, 36.0)).rounding(9.0)).clicked() {
                                 self.confirm = Some(ConfirmKind::RestartExplorer);
@@ -741,7 +732,6 @@ impl PftApp {
         if let Some(kind) = self.confirm {
             let title = match kind {
                 ConfirmKind::Transfer => "确认开始安全转移？",
-                ConfirmKind::Restore => "确认恢复 Windows 默认位置？",
                 ConfirmKind::RestartExplorer => "重启 Windows 资源管理器？",
             };
             let mut action: Option<bool> = None; // Some(true)=确认 Some(false)=取消
@@ -765,11 +755,6 @@ impl PftApp {
                                 }
                             }
                         }
-                        ConfirmKind::Restore => {
-                            ui.label(RichText::new("将把勾选的文件夹恢复为 Windows 默认系统路径（如 C:\\Users\\<你>\\Desktop）。").size(12.5));
-                            ui.add_space(6.0);
-                            ui.checkbox(&mut self.move_files, "同时把现有文件搬回默认目录（取消勾选则仅修改指向）");
-                        }
                         ConfirmKind::RestartExplorer => {
                             ui.label(RichText::new("会关闭并立即重新启动 explorer.exe，任务栏和桌面会闪一下重新加载，不会注销你的账号。").size(12.5));
                             ui.label(RichText::new("请确认资源管理器窗口里没有正在进行的文件复制。").size(12.0).color(AMBER));
@@ -791,8 +776,7 @@ impl PftApp {
                 self.confirm = None;
                 if yes {
                     match kind {
-                        ConfirmKind::Transfer => self.start_worker(false),
-                        ConfirmKind::Restore => self.start_worker(true),
+                        ConfirmKind::Transfer => self.start_worker(),
                         ConfirmKind::RestartExplorer => {
                             self.push_log("正在重启资源管理器…", AMBER);
                             let _ = Command::new("taskkill").args(["/f", "/im", "explorer.exe"]).status();

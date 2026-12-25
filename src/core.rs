@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Com::{CoTaskMemFree, COINIT_APARTMENTTHREADED, C
 use windows_sys::Win32::UI::Shell::{
     SHGetKnownFolderPath, SHSetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_CREATE,
-    KF_FLAG_DEFAULT_PATH, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -82,8 +82,11 @@ pub fn current_path(spec: &FolderSpec) -> Result<PathBuf, String> {
     known_path_with_flags(spec, 0)
 }
 
+/// 返回 Windows 默认个人目录（%USERPROFILE%\<英文名>）。
+/// 不用 KF_FLAG_DEFAULT_PATH：在已重定向过的 Win11 上实测它会返回当前路径而非初始默认路径。
 pub fn default_windows_path(spec: &FolderSpec) -> Result<PathBuf, String> {
-    known_path_with_flags(spec, KF_FLAG_DEFAULT_PATH as u32)
+    let base = std::env::var_os("USERPROFILE").ok_or("找不到 USERPROFILE 环境变量")?;
+    Ok(PathBuf::from(base).join(spec.folder_name))
 }
 
 pub fn set_known_path(spec: &FolderSpec, path: &Path) -> Result<(), String> {
