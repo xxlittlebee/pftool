@@ -1,5 +1,5 @@
 [package]
-name = "pft-win11"
+name = "pftool"
 version = "1.0.0"
 edition = "2021"
 description = "个人文件夹转移工具 (PftTool)：Rust 编写的 Windows 10/11 六个常用个人文件夹安全迁移工具"
@@ -10,6 +10,10 @@ repository = "https://github.com/xxlittlebee/pftool"
 homepage = "https://github.com/xxlittlebee/pftool"
 keywords = ["windows", "known-folder", "folder-mover", "egui"]
 categories = ["gui", "filesystem", "os::windows-apis"]
+
+[lib]
+name = "pft_win11"
+path = "src/lib.rs"
 
 [dependencies]
 windows-sys = { version = "0.59", features = [

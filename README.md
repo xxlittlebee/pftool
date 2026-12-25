@@ -55,7 +55,9 @@ cargo test --lib
 cargo build --release
 ```
 
-编译产物位于 `target/release/pft-win11.exe`。仓库自带 `build.rs` 会自动查找 `windres`（binutils），找不到时自动回退调用 Windows SDK 的 `rc.exe`。
+编译产物位于 `target/release/pftool.exe`（包名为 `pftool`，库名保留 `pft_win11`）。仓库自带 `build.rs` 会自动查找 `windres`（binutils），找不到时自动回退调用 Windows SDK 的 `rc.exe`。
+
+> **发布文件命名约定**：对外分发或上传 Release 时，统一将编译产物重命名为 `pftool-<版本号>.exe`（例如 `pftool-1.0.0.exe`），纯英文文件名避免中文在部分下载器、网盘或跨系统场景下的编码兼容问题。
 
 ### 2. GNU 工具链（无需 Visual Studio，需要 MinGW binutils）
 

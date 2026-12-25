@@ -161,7 +161,7 @@ BEGIN
             VALUE "FileDescription", "个人文件夹转移工具"
             VALUE "ProductName", "个人文件夹转移工具"
             VALUE "InternalName", "PftTool"
-            VALUE "OriginalFilename", "个人文件夹转移工具-1.0.0.exe"
+            VALUE "OriginalFilename", "pftool-1.0.0.exe"
             VALUE "Comments", "English Name: Personal Folder Transfer Tool"
             VALUE "FileVersion", "1.0.0.0"
             VALUE "ProductVersion", "1.0.0"
