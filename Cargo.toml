@@ -1,0 +1,34 @@
+[package]
+name = "pft-win11"
+version = "1.0.0"
+edition = "2021"
+description = "个人文件夹转移工具 (PftTool)：Rust 编写的 Windows 10/11 六个常用个人文件夹安全迁移工具"
+authors = ["iceshell"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/xxlittlebee/pftool"
+homepage = "https://github.com/xxlittlebee/pftool"
+keywords = ["windows", "known-folder", "folder-mover", "egui"]
+categories = ["gui", "filesystem", "os::windows-apis"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = "thin"
