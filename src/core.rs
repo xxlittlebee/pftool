@@ -376,7 +376,7 @@ pub fn execute_transfer_flow(
 
 fn app_data_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA 环境变量")?;
-    let dir = PathBuf::from(base).join("PftWin11");
+    let dir = PathBuf::from(base).join("pftool");
     fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败：{}", e))?;
     Ok(dir)
 }

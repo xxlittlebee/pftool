@@ -38,7 +38,7 @@
   - 跨盘或目标已存在的合并场景：`robocopy` **只复制不删除源**（绝不加 `/MOV` 或 `/MOVE`），只有新指向验证通过后才清理源目录中的普通文件。
 - **整批预检，宁停勿错**：任一勾选项目标非法（磁盘根目录、Windows 系统目录内、与源目录互相嵌套、非本地固定磁盘、UNC 路径、跨盘剩余空间不足），**整批直接拦截、零改动**。
 - **重解析点保护**：全程 `/XJ` 并跳过符号链接 / Junction（交接点），避免 OneDrive 或目录联接引发死循环或误搬其他磁盘内容；清理源目录时同样跳过重解析点。
-- **旧路径留档**：每次变更前把上一次路径记录到 `%LOCALAPPDATA%\PftWin11\previous_paths.tsv`（每个文件夹保留最近一次修改前的路径）。
+- **旧路径留档**：每次变更前把上一次路径记录到 `%LOCALAPPDATA%\pftool\previous_paths.tsv`（每个文件夹保留最近一次修改前的路径）。
 
 ## 使用注意
 
@@ -60,7 +60,7 @@ cargo test --lib
 cargo build --release
 ```
 
-编译产物位于 `target/release/pftool.exe`（包名为 `pftool`，库名保留 `pft_win11`）。仓库自带 `build.rs` 会自动查找 `windres`（binutils），找不到时自动回退调用 Windows SDK 的 `rc.exe`。
+编译产物位于 `target/release/pftool.exe`（包名与库名均为 `pftool`）。仓库自带 `build.rs` 会自动查找 `windres`（binutils），找不到时自动回退调用 Windows SDK 的 `rc.exe`。
 
 > **发布文件命名约定**：对外分发或上传 Release 时，统一将编译产物重命名为 `pftool-<版本号>.exe`（例如 `pftool-1.0.0.exe`），纯英文文件名避免中文在部分下载器、网盘或跨系统场景下的编码兼容问题。
 

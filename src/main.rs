@@ -2,7 +2,7 @@
 #![allow(float_literal_f32_fallback)]
 
 use eframe::egui::{self, Color32, RichText, Stroke};
-use pft_win11::core;
+use pftool::core;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -89,7 +89,7 @@ impl PftApp {
         let base_root = base.to_string_lossy().to_string();
 
         let (tx, rx) = channel();
-        let raw_icon = pft_win11::icon::render_rgba(128);
+        let raw_icon = pftool::icon::render_rgba(128);
         let icon_tex = cc.egui_ctx.load_texture(
             "pft_app_icon",
             egui::ColorImage::from_rgba_unmultiplied([128, 128], &raw_icon),
@@ -562,7 +562,6 @@ impl eframe::App for PftApp {
                                         col,
                                     );
 
-
                                     // 悬停路径框可查看完整当前位置与目标位置
                                     let tgt_tip = if derived[i].is_empty() {
                                         "（请先在上方填写目标根目录）".to_string()
@@ -947,7 +946,7 @@ fn os_subtitle() -> String {
 
 fn make_icon() -> Arc<egui::IconData> {
     let size = 64u32;
-    let rgba = pft_win11::icon::render_rgba(size as usize);
+    let rgba = pftool::icon::render_rgba(size as usize);
     Arc::new(egui::IconData { rgba, width: size, height: size })
 }
 

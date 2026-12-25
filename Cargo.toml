@@ -12,7 +12,7 @@ keywords = ["windows", "known-folder", "folder-mover", "egui"]
 categories = ["gui", "filesystem", "os::windows-apis"]
 
 [lib]
-name = "pft_win11"
+name = "pftool"
 path = "src/lib.rs"
 
 [dependencies]
