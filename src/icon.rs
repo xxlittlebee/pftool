@@ -34,9 +34,10 @@ pub fn render_rgba(size: usize) -> Vec<u8> {
     for y in 0..size {
         for x in 0..size {
             let mut acc = [0.0f64; 4];
-            // 4x4 sub-pixel supersampling for crisp, artifact-free edges.
+            // 4x4 sub-pixel supersampling: compose layers per sample, then average all 16 samples.
             for sy in 0..4 {
                 for sx in 0..4 {
+                    let mut sub = [0.0f64; 4];
                     let px = (x as f32 + (sx as f32 + 0.5) * 0.25) * scale;
                     let py = (y as f32 + (sy as f32 + 0.5) * 0.25) * scale;
 
@@ -48,18 +49,18 @@ pub fn render_rgba(size: usize) -> Vec<u8> {
                         130.0 + (99.0 - 130.0) * t,
                         246.0 + (235.0 - 246.0) * t,
                     ];
-                    over(&mut acc, bg_col, (0.5 - d_bg).clamp(0.0, 1.0) as f64);
+                    over(&mut sub, bg_col, (0.5 - d_bg).clamp(0.0, 1.0) as f64);
 
                     // 2) White folder (tab + body union), shifted slightly up-left.
                     let d_tab = sd_rbox(px, py, 20.5, 21.0, 8.0, 3.2, 1.6);
                     let d_body = sd_rbox(px, py, 28.5, 33.0, 17.0, 11.5, 3.2);
                     let a_folder = (0.5 - d_tab.min(d_body)).clamp(0.0, 1.0) as f64;
-                    over(&mut acc, [255.0, 255.0, 255.0], a_folder);
+                    over(&mut sub, [255.0, 255.0, 255.0], a_folder);
 
                     // 3) White ring border around the bottom-right green badge (clean separation).
                     let dist_badge = (px - 42.5).hypot(py - 42.5);
                     let a_ring = (0.5 - (dist_badge - 14.2)).clamp(0.0, 1.0) as f64;
-                    over(&mut acc, [255.0, 255.0, 255.0], a_ring);
+                    over(&mut sub, [255.0, 255.0, 255.0], a_ring);
 
                     // 4) Green circular badge.
                     let d_circle = dist_badge - 12.8;
@@ -69,14 +70,17 @@ pub fn render_rgba(size: usize) -> Vec<u8> {
                         197.0 + (163.0 - 197.0) * tg,
                         94.0 + (74.0 - 94.0) * tg,
                     ];
-                    over(&mut acc, green_col, (0.5 - d_circle).clamp(0.0, 1.0) as f64);
+                    over(&mut sub, green_col, (0.5 - d_circle).clamp(0.0, 1.0) as f64);
 
                     // 5) Bold white right arrow (shaft + chevron head as rounded capsules).
                     let d_shaft = sd_segment(px, py, 36.8, 42.5, 48.6, 42.5, 2.2);
                     let d_w1 = sd_segment(px, py, 42.2, 36.3, 48.6, 42.5, 2.2);
                     let d_w2 = sd_segment(px, py, 42.2, 48.7, 48.6, 42.5, 2.2);
                     let d_arrow = d_shaft.min(d_w1.min(d_w2));
-                    over(&mut acc, [255.0, 255.0, 255.0], (0.5 - d_arrow).clamp(0.0, 1.0) as f64);
+                    over(&mut sub, [255.0, 255.0, 255.0], (0.5 - d_arrow).clamp(0.0, 1.0) as f64);
+                    for k in 0..4 {
+                        acc[k] += sub[k];
+                    }
                 }
             }
 
@@ -120,4 +124,23 @@ pub fn dib_bytes(size: usize, rgba: &[u8]) -> Vec<u8> {
     }
     v.resize(40 + img_size + mask_stride * size, 0u8);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_interior_is_fully_opaque_and_corners_transparent() {
+        let size = 64usize;
+        let rgba = render_rgba(size);
+        // Center of the blue square must be opaque (alpha = 255).
+        let center_a = rgba[(32 * size + 32) * 4 + 3];
+        // Also sample several points inside the blue square away from folder/badge.
+        let left_bg_a = rgba[(40 * size + 8) * 4 + 3];
+        assert_eq!(center_a, 255, "center alpha must be 255, got {center_a}");
+        assert_eq!(left_bg_a, 255, "left background alpha must be 255, got {left_bg_a}");
+        // Outer corner outside rounded square must be fully transparent.
+        assert_eq!(rgba[3], 0);
+    }
 }
