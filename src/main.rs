@@ -3,8 +3,11 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use pftool::core;
+use pftool::folder_icon;
+use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -38,7 +41,6 @@ enum BgEvent {
 #[derive(Clone, Copy, PartialEq)]
 enum ConfirmKind {
     Transfer,
-    RestartExplorer,
 }
 
 struct LogItem {
@@ -66,6 +68,11 @@ struct PftApp {
     confirm: Option<ConfirmKind>,
     result_popup: Option<(bool, String)>,
     show_about: bool,
+    custom_root_icon: bool,
+    icon_source: String,
+    display_name_input: String,
+    show_icon_picker: bool,
+    icon_tex_cache: HashMap<String, egui::TextureHandle>,
     dwm_init: bool,
     icon_tex: egui::TextureHandle,
 }
@@ -112,9 +119,20 @@ impl PftApp {
             confirm: None,
             result_popup: None,
             show_about: false,
+            custom_root_icon: false,
+            icon_source: folder_icon::recommended_icon_ref(),
+            display_name_input: "个人".to_string(),
+            show_icon_picker: false,
+            icon_tex_cache: HashMap::new(),
             dwm_init: false,
             icon_tex,
         };
+        if let Some(existing) = app
+            .current_personal_root()
+            .and_then(|p| folder_icon::get_folder_icon(&p))
+        {
+            app.icon_source = existing;
+        }
         app.push_log("已加载六个常用文件夹，默认全部勾选（基于系统 Known Folder 接口）。", ACCENT);
         app
     }
@@ -123,6 +141,117 @@ impl PftApp {
         self.logs.push(LogItem { text: text.into(), color });
         if self.logs.len() > 500 {
             self.logs.drain(0..self.logs.len() - 500);
+        }
+    }
+
+    fn sync_root_icon_state(&mut self) {
+        let dir = self.base_root.trim();
+        if dir.is_empty() {
+            self.custom_root_icon = false;
+            return;
+        }
+        if let Some(src) = folder_icon::get_folder_icon(std::path::Path::new(dir)) {
+            self.icon_source = src;
+            self.custom_root_icon = true;
+        } else {
+            self.custom_root_icon = false;
+        }
+    }
+
+    fn icon_texture_for(&mut self, ctx: &egui::Context, source: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.icon_tex_cache.get(source) {
+            return Some(t.clone());
+        }
+        let rgba = folder_icon::extract_icon_rgba(source, 64)?;
+        let tex = ctx.load_texture(
+            format!("folder_icon_{}", source),
+            egui::ColorImage::from_rgba_premultiplied([64, 64], &rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        self.icon_tex_cache.insert(source.to_string(), tex.clone());
+        Some(tex)
+    }
+
+    /// 当前电脑实际设置的个人文件夹根目录：取当前文档路径（或桌面路径）的父目录（如 D:\Personal）。
+    fn current_personal_root(&self) -> Option<PathBuf> {
+        for idx in [1usize, 0usize] {
+            if let Some(Some(p)) = self.current.get(idx) {
+                if let Some(parent) = std::path::Path::new(p).parent() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        None
+    }
+
+    /// 图标/显示名的作用目录：固定为当前电脑设置的个人文件夹根目录（绝不改上方未迁移的地址，也不改下方六个子文件夹本身）。
+    fn icon_target_dirs(&self) -> Vec<PathBuf> {
+        self.current_personal_root().into_iter().collect()
+    }
+
+    fn apply_selected_icon(&mut self) {
+        let targets = self.icon_target_dirs();
+        if targets.is_empty() {
+            self.push_log("未能读取当前个人文件夹根目录，请先点「刷新路径」后重试。", AMBER);
+            return;
+        }
+        let mode = "当前电脑设置的个人文件夹根目录";
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        for dir in &targets {
+            match folder_icon::set_folder_icon(dir, &self.icon_source) {
+                Ok(()) => {
+                    ok += 1;
+                    self.push_log(format!("已给 {} 设置图标 {}", dir.display(), folder_icon::short_icon_label(&self.icon_source)), GREEN);
+                }
+                Err(e) => {
+                    fail += 1;
+                    self.push_log(format!("设置 {} 图标失败：{e}", dir.display()), RED);
+                }
+            }
+        }
+        self.push_log(
+            format!("图标应用完成（目标类型：{mode}，成功 {ok} 个，失败 {fail} 个），全程未移动任何文件夹位置。"),
+            if fail == 0 { ACCENT } else { AMBER },
+        );
+    }
+
+    fn clear_selected_icon(&mut self) {
+        let targets = self.icon_target_dirs();
+        if targets.is_empty() {
+            self.push_log("没有可恢复默认图标的目标文件夹。", AMBER);
+            return;
+        }
+        for dir in &targets {
+            match folder_icon::clear_folder_icon(dir) {
+                Ok(()) => self.push_log(format!("已恢复 {} 的默认系统文件夹图标。", dir.display()), TEXT_MUTED),
+                Err(e) => self.push_log(format!("恢复 {} 默认图标失败：{e}", dir.display()), RED),
+            }
+        }
+    }
+
+    fn apply_display_name(&mut self) {
+        let name = self.display_name_input.trim().to_string();
+        if name.is_empty() {
+            self.push_log("请先输入想显示的文件夹名称（只改显示名，不改真实目录名）。", AMBER);
+            return;
+        }
+        let targets = self.icon_target_dirs();
+        for dir in &targets {
+            match folder_icon::set_folder_display_name(dir, &name) {
+                Ok(()) => self.push_log(format!("已把 {} 的显示名称改为「{}」（磁盘真实目录名与路径均未改变）。", dir.display(), name), GREEN),
+                Err(e) => self.push_log(format!("设置 {} 显示名称失败：{e}", dir.display()), RED),
+            }
+        }
+    }
+
+    fn clear_display_name(&mut self) {
+        let targets = self.icon_target_dirs();
+        for dir in &targets {
+            match folder_icon::clear_folder_display_name(dir) {
+                Ok(()) => self.push_log(format!("已恢复 {} 的默认显示名称（未改动真实目录）。", dir.display()), TEXT_MUTED),
+                Err(e) => self.push_log(format!("恢复 {} 显示名称失败：{e}", dir.display()), RED),
+            }
         }
     }
 
@@ -171,6 +300,26 @@ impl PftApp {
             .collect()
     }
 
+    fn restart_explorer_silent(&mut self) {
+        self.push_log("正在静默重启资源管理器…", AMBER);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/f", "/im", "explorer.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(std::time::Duration::from_millis(500));
+        let _ = Command::new("explorer.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        self.push_log("资源管理器已重新启动（未弹出命令行窗口）。", GREEN);
+    }
+
     fn start_worker(&mut self) {
         if self.running {
             return;
@@ -194,6 +343,11 @@ impl PftApp {
         let derived = self.derived_targets();
         let targets: Vec<PathBuf> = chosen.iter().map(|&i| PathBuf::from(&derived[i])).collect();
         let move_files = self.move_files;
+        let icon_job: Option<(PathBuf, String)> = if self.custom_root_icon {
+            Some((PathBuf::from(self.base_root.trim()), self.icon_source.clone()))
+        } else {
+            None
+        };
         let tx = self.tx.clone();
         let ctx = self.ctx_handle.clone();
 
@@ -247,6 +401,23 @@ impl PftApp {
             }
             core::notify_shell_changed();
             let all_now: Vec<Option<String>> = core::specs().iter().map(|s| core::current_path(s).ok().map(|p| p.to_string_lossy().to_string())).collect();
+            if let Some((fallback_root, src)) = icon_job {
+                if fail == 0 && ok > 0 {
+                    let new_root = all_now.get(1).and_then(|o| o.as_ref()).and_then(|p| PathBuf::from(p).parent().map(|x| x.to_path_buf()))
+                        .or_else(|| all_now.get(0).and_then(|o| o.as_ref()).and_then(|p| PathBuf::from(p).parent().map(|x| x.to_path_buf())))
+                        .unwrap_or(fallback_root);
+                    match folder_icon::set_folder_icon(&new_root, &src) {
+                        Ok(()) => {
+                            let _ = tx.send(BgEvent::Log(format!("[图标] 迁移完成，已给新个人根目录 {} 应用 {}（随转移一并执行）", new_root.display(), folder_icon::short_icon_label(&src)), GREEN));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgEvent::Log(format!("[图标] 给新个人根目录设置图标失败：{}", e), RED));
+                        }
+                    }
+                } else {
+                    let _ = tx.send(BgEvent::Log("本次转移未全部成功，已跳过自动应用自定义图标（可稍后勾上图标手动点「应用」）。".to_string(), AMBER));
+                }
+            }
             let _ = tx.send(BgEvent::PathsRefreshed(all_now));
             let head = if fail == 0 { "处理完成" } else { "处理结束（部分项目未成功，详情见日志）" };
             let _ = tx.send(BgEvent::Done { ok, fail, summary: format!("{}\n\n{}", head, lines.join("\n")) });
@@ -462,18 +633,22 @@ impl eframe::App for PftApp {
                     });
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
-                        let btn_w = 100.0;
-                        let edit_w = (ui.available_width() - btn_w - 12.0).max(200.0);
+                        let btn_w = 92.0;
+                        let edit_w = (ui.available_width() - btn_w - 16.0).max(200.0);
                         ui.add_enabled_ui(!self.running, |ui| {
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.base_root).desired_width(edit_w).font(egui::FontId::proportional(13.5)));
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.base_root).desired_width(edit_w).font(egui::FontId::proportional(13.5)).min_size(egui::vec2(edit_w, 32.0)).vertical_align(egui::Align::Center));
                             if r.changed() {
                                 self.root_touched = true;
                             }
+                            if r.lost_focus() {
+                                self.sync_root_icon_state();
+                            }
                             ui.add_space(4.0);
-                            if ui.add_sized([92.0, 32.0], egui::Button::new("浏览…").fill(Color32::from_rgb(0xF1, 0xF5, 0xF9))).clicked() {
+                            if ui.add_sized([btn_w, 32.0], egui::Button::new("浏览…").fill(Color32::from_rgb(0xF1, 0xF5, 0xF9))).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.base_root = dir.to_string_lossy().to_string();
                                     self.root_touched = true;
+                                    self.sync_root_icon_state();
                                 }
                             }
                         });
@@ -481,6 +656,66 @@ impl eframe::App for PftApp {
                     if self.base_root.trim().is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new("请先填写上方目标根目录，或点击「浏览…」选择文件夹").size(12.0).color(AMBER));
+                    }
+                    ui.add_space(4.0);
+                    // 与下方卡片一致的紧凑行：固定相对坐标，复选框与图标严格同一中线
+                    {
+                        let (rr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+                        let cy = rr.center().y;
+                        // 复选框：与下方卡片相同的 20x20 定位方式
+                        let cb_r = egui::Rect::from_center_size(egui::pos2(rr.left() + 10.0, cy), egui::vec2(20.0, 20.0));
+                        ui.allocate_ui_at_rect(cb_r, |ui| {
+                            ui.add_enabled_ui(!self.running, |ui| {
+                                ui.checkbox(&mut self.custom_root_icon, "")
+                                    .on_hover_text("作用于当前个人根目录：勾选时点「应用」连同图标一起改（开始转移全部成功后也自动给新根目录加图标）；不勾选时只改名称框里的显示名");
+                            });
+                        });
+                        // 图标小块：中心相对位置与下方卡片彩色图标块一致
+                        let br = egui::Rect::from_center_size(egui::pos2(rr.left() + 38.0, cy), egui::vec2(32.0, 32.0));
+                        ui.painter().rect_filled(br, 8.0, Color32::from_rgb(0xE6, 0xF7, 0xF4));
+                        let src = self.icon_source.clone();
+                        if let Some(tex) = self.icon_texture_for(ui.ctx(), &src) {
+                            let draw_r = egui::Rect::from_center_size(br.center(), egui::vec2(22.0, 22.0));
+                            ui.painter().image(tex.id(), draw_r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        let icon_resp = ui.interact(br, ui.id().with("custom_row_icon_tile"), egui::Sense::click());
+                        if icon_resp.on_hover_text("当前图标样式；点击可换其他图标或恢复默认图标/名称（会自动勾上图标复选框）").clicked() {
+                            self.custom_root_icon = true;
+                            self.show_icon_picker = true;
+                        }
+                        // 名称输入框：与中线对齐
+                        let name_rect = egui::Rect::from_center_size(egui::pos2(rr.left() + 64.0 + 105.0, cy), egui::vec2(210.0, 30.0));
+                        ui.allocate_ui_at_rect(name_rect, |ui| {
+                            ui.add_enabled_ui(!self.running, |ui| {
+                                ui.set_width(210.0);
+                                ui.add(egui::TextEdit::singleline(&mut self.display_name_input).desired_width(210.0).min_size(egui::vec2(210.0, 30.0)).vertical_align(egui::Align::Center))
+                                    .on_hover_text("框内是文件夹显示名称（只改显示的字，不改真实路径）；点右侧「应用」生效");
+                            });
+                        });
+                        // 应用按钮：浅蓝底、文字在按钮正中绘制
+                        let btn_rect = egui::Rect::from_center_size(egui::pos2(rr.left() + 64.0 + 210.0 + 46.0 + 10.0, cy), egui::vec2(76.0, 30.0));
+                        let sense = if self.running { egui::Sense::hover() } else { egui::Sense::click() };
+                        let btn_resp = ui.interact(btn_rect, ui.id().with("custom_row_apply_btn"), sense);
+                        let hovered = btn_resp.hovered() && !self.running;
+                        let bg = if hovered { Color32::from_rgb(0xDB, 0xEA, 0xFE) } else { Color32::from_rgb(0xEF, 0xF6, 0xFF) };
+                        ui.painter().rect_filled(btn_rect, 7.0, bg);
+                        ui.painter().rect_stroke(btn_rect, 7.0, Stroke::new(1.0, Color32::from_rgb(0xBF, 0xDB, 0xFE)));
+                        ui.painter().text(btn_rect.center(), egui::Align2::CENTER_CENTER, "应用", egui::FontId::proportional(12.5), Color32::from_rgb(0x1D, 0x4E, 0xD8));
+                        if btn_resp.on_hover_text("把勾选的图标和框内名称应用到目标文件夹").clicked() {
+                            let has_icon = self.custom_root_icon;
+                            let has_name = !self.display_name_input.trim().is_empty();
+                            if has_icon { self.apply_selected_icon(); }
+                            if has_name { self.apply_display_name(); }
+                            if !has_icon && !has_name {
+                                self.push_log("未勾选图标且名称框为空，没有需要应用的内容（可先勾选图标，或在名称框填入显示名字）。", AMBER);
+                            }
+                        }
+                        // 灰色小字备注（与中线对齐）
+                        let tip_rect = egui::Rect::from_min_size(egui::pos2(btn_rect.right() + 12.0, cy - 9.0), egui::vec2(540.0, 18.0));
+                        ui.allocate_ui_at_rect(tip_rect, |ui| {
+                            ui.label(RichText::new("作用于当前个人根目录：勾图标连图标一起改，不勾只改显示名").size(11.5).color(TEXT_MUTED))
+                                .on_hover_text("始终作用于当前电脑已生效的个人文件夹根目录（如 D:\\Personal），不动上方待迁移地址、也不动下方六个子文件夹；点图标块可换样式或单独恢复默认。");
+                        });
                     }
                 });
 
@@ -511,17 +746,23 @@ impl eframe::App for PftApp {
                                         ui.add_enabled_ui(!self.running, |ui| { ui.checkbox(&mut self.selected[i], ""); });
                                     });
 
-                                    // 彩色文件夹图标
-                                    let br = egui::Rect::from_center_size(egui::pos2(rr.left() + 38.0, cy), egui::vec2(32.0, 32.0));
-                                    ui.painter().rect_filled(br, 8.0, BADGES[i].0);
-                                    draw_folder_icon(ui.painter(), br.shrink(5.0), BADGES[i].1);
+                                    // 系统原生彩色文件夹图标（imageres.dll 按资源 ID 提取，不再叠底色方块）
+                                    let native_src = folder_icon::native_imageres_ref(folder_icon::CARD_ICON_RESOURCE_IDS[i]);
+                                    if let Some(tex) = self.icon_texture_for(ui.ctx(), &native_src) {
+                                        let d = egui::Rect::from_center_size(egui::pos2(rr.left() + 40.0, cy), egui::vec2(38.0, 38.0));
+                                        ui.painter().image(tex.id(), d, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                    } else {
+                                        let br = egui::Rect::from_center_size(egui::pos2(rr.left() + 38.0, cy), egui::vec2(32.0, 32.0));
+                                        ui.painter().rect_filled(br, 8.0, BADGES[i].0);
+                                        draw_folder_icon(ui.painter(), br.shrink(5.0), BADGES[i].1);
+                                    }
 
-                                    // 文件夹名称（中文 + 英文）
-                                    let name_x = rr.left() + 62.0;
-                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 18.0), egui::vec2(70.0, 20.0)), |ui| {
+                                    // 文件夹名称（中文 + 英文），与左侧原生图标留出 9px 间距
+                                    let name_x = rr.left() + 68.0;
+                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 18.0), egui::vec2(66.0, 20.0)), |ui| {
                                         ui.label(RichText::new(self.specs[i].label).size(14.0).strong());
                                     });
-                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(70.0, 16.0)), |ui| {
+                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(66.0, 16.0)), |ui| {
                                         ui.label(RichText::new(self.specs[i].folder_name).size(10.0).color(TEXT_MUTED));
                                     });
 
@@ -601,7 +842,7 @@ impl eframe::App for PftApp {
                                 }
                             }
                             if ui.add_enabled(!self.running, egui::Button::new(RichText::new("重启资源管理器").size(12.0).color(AMBER)).min_size(egui::vec2(110.0, 36.0)).rounding(9.0)).clicked() {
-                                self.confirm = Some(ConfirmKind::RestartExplorer);
+                                self.restart_explorer_silent();
                             }
                         });
                     });
@@ -658,11 +899,103 @@ impl eframe::App for PftApp {
 
 impl PftApp {
     fn show_modals(&mut self, ctx: &egui::Context) {
-        if self.confirm.is_some() || self.result_popup.is_some() || self.show_about {
+        if self.confirm.is_some() || self.result_popup.is_some() || self.show_about || self.show_icon_picker {
             // 半透明遮罩
             let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("pft_dim"));
             let screen = ctx.screen_rect();
             ctx.layer_painter(layer).rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 90));
+        }
+
+        if self.show_icon_picker {
+            let mut open = self.show_icon_picker;
+            egui::Window::new(RichText::new("选择文件夹图标与显示名称").size(16.0).strong().color(TEXT_DARK))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(620.0)
+                .frame(egui::Frame::none().fill(Color32::WHITE).stroke(Stroke::new(1.0, BORDER)).rounding(14.0).inner_margin(egui::Margin::symmetric(20.0, 18.0)))
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("点击格子选择图标（不立即修改文件），再点下方「立即应用图标」只改图标；点图标块也可快速换样式。").size(12.0).color(TEXT_MUTED));
+                    let scope_text = {
+                        let r = self.current_personal_root().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "读取失败".into());
+                        format!("目标文件夹（当前电脑设置的个人文件夹根目录）：{}", r)
+                    };
+                    ui.label(RichText::new(scope_text).size(12.0).color(TEXT_DARK));
+                    ui.add_space(10.0);
+                    const GALLERY: [i32; 24] = [83, 74, 9, 54, 3, 4, 5, 6, 13, 16, 17, 18, 49, 50, 60, 61, 68, 72, 73, 76, 77, 81, 88, 91];
+                    for row in 0..3 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for col in 0..8 {
+                                let idx = GALLERY[row * 8 + col];
+                                let src = folder_icon::system_imageres_ref(idx);
+                                let selected = self.icon_source == src;
+                                let resp = ui.allocate_ui(egui::vec2(56.0, 56.0), |ui| {
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), egui::Sense::click());
+                                    ui.painter().rect_filled(r, 9.0, if selected { Color32::from_rgb(0xEF, 0xF6, 0xFF) } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) });
+                                    ui.painter().rect_stroke(r, 9.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { ACCENT } else { BORDER }));
+                                    if let Some(tex) = self.icon_texture_for(ui.ctx(), &src) {
+                                        let d = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), egui::vec2(30.0, 30.0));
+                                        ui.painter().image(tex.id(), d, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                    }
+                                    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 10.0), egui::Align2::CENTER_CENTER, format!("#{idx}"), egui::FontId::proportional(10.5), if selected { ACCENT } else { TEXT_MUTED });
+                                    resp
+                                }).inner;
+                                if resp.clicked() {
+                                    self.icon_source = src;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("用推荐图标 (#09)").size(12.0)).min_size(egui::vec2(132.0, 32.0)).rounding(8.0)).clicked() {
+                            self.icon_source = folder_icon::recommended_icon_ref();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("浏览 .ico 图标文件…").size(12.0)).min_size(egui::vec2(140.0, 32.0)).rounding(8.0)).clicked() {
+                            if let Some(p) = rfd::FileDialog::new().add_filter("Windows 图标", &["ico"]).pick_file() {
+                                self.icon_source = format!("{},0", p.to_string_lossy());
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("立即应用图标").color(Color32::WHITE).strong()).fill(ACCENT).rounding(8.0).min_size(egui::vec2(124.0, 34.0)))
+                            .on_hover_text("只给目标文件夹设置当前选中的图标，不移动任何文件夹")
+                            .clicked()
+                        {
+                            self.apply_selected_icon();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("恢复默认图标").size(12.5)).min_size(egui::vec2(112.0, 34.0)).rounding(8.0))
+                            .on_hover_text("清除目标文件夹的自定义图标、恢复系统默认图标，只改图标不动位置")
+                            .clicked()
+                        {
+                            self.clear_selected_icon();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("关闭").color(Color32::WHITE).strong()).fill(ACCENT).rounding(8.0).min_size(egui::vec2(88.0, 32.0))).clicked() {
+                                self.show_icon_picker = false;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("自定义显示名称（只改资源管理器里显示的字，如 Desktop 显示成「桌面」，真实目录名与路径不变）：").size(12.0).color(TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.display_name_input).desired_width(260.0).hint_text("输入显示名称，例如 iceshell"));
+                        if ui.add(egui::Button::new(RichText::new("应用名称").size(12.0)).min_size(egui::vec2(96.0, 30.0)).rounding(8.0)).clicked() {
+                            self.apply_display_name();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("恢复默认名称").size(12.0)).min_size(egui::vec2(112.0, 30.0)).rounding(8.0)).clicked() {
+                            self.clear_display_name();
+                        }
+                    });
+                });
+            if !open {
+                self.show_icon_picker = false;
+            }
         }
 
         if self.show_about {
@@ -732,7 +1065,6 @@ impl PftApp {
         if let Some(kind) = self.confirm {
             let title = match kind {
                 ConfirmKind::Transfer => "确认开始安全转移？",
-                ConfirmKind::RestartExplorer => "重启 Windows 资源管理器？",
             };
             let mut action: Option<bool> = None; // Some(true)=确认 Some(false)=取消
             let derived_targets = self.derived_targets();
@@ -748,16 +1080,15 @@ impl PftApp {
                         ConfirmKind::Transfer => {
                             ui.label(RichText::new("执行顺序：整批预检 → 复制/准备文件 → 写系统指向并读回核对 → 成功后清源。").size(12.5).color(TEXT_MUTED));
                             ui.label(RichText::new("任何一项预检失败都会整批拦截；单项目改指向失败不会删除源文件。").size(12.5).color(GREEN));
+                            if self.custom_root_icon {
+                                ui.label(RichText::new(format!("已勾选自定义图标：所选项目全部转移成功后，自动给新个人根目录应用 {}。", folder_icon::short_icon_label(&self.icon_source))).size(12.0).color(ACCENT));
+                            }
                             ui.add_space(6.0);
                             for i in 0..6 {
                                 if self.selected[i] {
                                     ui.label(RichText::new(format!("• {}  →  {}", self.specs[i].label, derived_targets[i])).size(12.5));
                                 }
                             }
-                        }
-                        ConfirmKind::RestartExplorer => {
-                            ui.label(RichText::new("会关闭并立即重新启动 explorer.exe，任务栏和桌面会闪一下重新加载，不会注销你的账号。").size(12.5));
-                            ui.label(RichText::new("请确认资源管理器窗口里没有正在进行的文件复制。").size(12.0).color(AMBER));
                         }
                     }
                     ui.add_space(14.0);
@@ -777,13 +1108,6 @@ impl PftApp {
                 if yes {
                     match kind {
                         ConfirmKind::Transfer => self.start_worker(),
-                        ConfirmKind::RestartExplorer => {
-                            self.push_log("正在重启资源管理器…", AMBER);
-                            let _ = Command::new("taskkill").args(["/f", "/im", "explorer.exe"]).status();
-                            thread::sleep(std::time::Duration::from_millis(600));
-                            let _ = Command::new("explorer.exe").spawn();
-                            self.push_log("资源管理器已重新启动。", GREEN);
-                        }
                     }
                 }
             }
@@ -993,7 +1317,7 @@ fn initial_center_logical() -> (f32, f32) {
                     let mw = (mi.rcWork.right - mi.rcWork.left) as f32;
                     let mh = (mi.rcWork.bottom - mi.rcWork.top) as f32;
                     let phys_w = 900.0 * scale;
-                    let phys_h = 600.0 * scale;
+                    let phys_h = 628.0 * scale;
                     let px = mi.rcWork.left as f32 + (mw - phys_w) / 2.0;
                     let py = mi.rcWork.top as f32 + (mh - phys_h) / 2.0;
                     return (px / scale, py / scale);
@@ -1008,7 +1332,7 @@ fn main() -> eframe::Result<()> {
     let (init_x, init_y) = initial_center_logical();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
+            .with_inner_size([900.0, 628.0])
             .with_min_inner_size([860.0, 560.0])
             .with_position(egui::pos2(init_x, init_y))
             .with_decorations(false)
