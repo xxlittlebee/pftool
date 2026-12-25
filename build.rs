@@ -1,92 +1,19 @@
 // Build script: generates the application icon and Windows version resource
 // automatically so the repository only needs pure text source files.
 
+#[path = "src/icon.rs"]
+mod icon;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn sd_rbox(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    ox.hypot(oy) + qx.max(qy).min(0.0) - r
-}
-
-fn render_rgba(size: usize) -> Vec<u8> {
-    let mut out = vec![0u8; size * size * 4];
-    let scale = 64.0 / size as f32;
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc = [0.0f64; 4];
-            // 4x4 sub-pixel supersampling for smooth, artifact-free edges.
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = (x as f32 + (sx as f32 + 0.5) * 0.25) * scale;
-                    let py = (y as f32 + (sy as f32 + 0.5) * 0.25) * scale;
-                    let d_bg = sd_rbox(px, py, 32.0, 32.0, 26.0, 26.0, 12.5);
-                    let a_bg = (0.5 - d_bg).clamp(0.0, 1.0) as f64;
-                    let d_tab = sd_rbox(px, py, 21.5, 21.5, 8.5, 3.2, 1.6);
-                    let d_body = sd_rbox(px, py, 32.0, 35.5, 20.0, 12.0, 3.2);
-                    let a_fg = (0.5 - d_tab.min(d_body)).clamp(0.0, 1.0) as f64;
-                    let t = ((py - 6.0) / 52.0).clamp(0.0, 1.0) as f64;
-                    let br = 59.0 + (37.0 - 59.0) * t;
-                    let bgc = 130.0 + (99.0 - 130.0) * t;
-                    let bb = 246.0 + (235.0 - 246.0) * t;
-                    let oa = a_fg + a_bg * (1.0 - a_fg);
-                    if oa > 0.0 {
-                        acc[0] += 255.0 * a_fg + br * a_bg * (1.0 - a_fg);
-                        acc[1] += 255.0 * a_fg + bgc * a_bg * (1.0 - a_fg);
-                        acc[2] += 255.0 * a_fg + bb * a_bg * (1.0 - a_fg);
-                        acc[3] += oa;
-                    }
-                }
-            }
-            let a = (acc[3] / 16.0).clamp(0.0, 1.0);
-            let idx = (y * size + x) * 4;
-            if a > 0.00001 {
-                out[idx] = (acc[0] / 16.0 / a).round().clamp(0.0, 255.0) as u8;
-                out[idx + 1] = (acc[1] / 16.0 / a).round().clamp(0.0, 255.0) as u8;
-                out[idx + 2] = (acc[2] / 16.0 / a).round().clamp(0.0, 255.0) as u8;
-            }
-            out[idx + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    out
-}
-
-fn dib_bytes(size: usize, rgba: &[u8]) -> Vec<u8> {
-    let mask_stride = ((size + 31) / 32) * 4;
-    let img_size = size * size * 4;
-    let mut v = Vec::with_capacity(40 + img_size + mask_stride * size);
-    let push_u32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
-    push_u32(&mut v, 40);
-    push_u32(&mut v, size as u32);
-    push_u32(&mut v, (size * 2) as u32);
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&32u16.to_le_bytes());
-    push_u32(&mut v, 0);
-    push_u32(&mut v, img_size as u32);
-    push_u32(&mut v, 0);
-    push_u32(&mut v, 0);
-    push_u32(&mut v, 0);
-    push_u32(&mut v, 0);
-    for y in (0..size).rev() {
-        for x in 0..size {
-            let i = (y * size + x) * 4;
-            v.push(rgba[i + 2]);
-            v.push(rgba[i + 1]);
-            v.push(rgba[i]);
-            v.push(rgba[i + 3]);
-        }
-    }
-    v.resize(40 + img_size + mask_stride * size, 0u8);
-    v
-}
-
 fn write_ico(path: &PathBuf) {
     let sizes = [16usize, 24, 32, 48, 64, 128, 256];
-    let images: Vec<Vec<u8>> = sizes.iter().map(|&s| dib_bytes(s, &render_rgba(s))).collect();
+    let images: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&s| icon::dib_bytes(s, &icon::render_rgba(s)))
+        .collect();
     let mut ico = Vec::new();
     ico.extend_from_slice(&0u16.to_le_bytes());
     ico.extend_from_slice(&1u16.to_le_bytes());
@@ -136,6 +63,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/icon.rs");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let ico_path = out_dir.join("app.ico");

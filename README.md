@@ -79,5 +79,6 @@ cargo build --release
 ## 源码结构
 
 - `src/core.rs`：六个 Known Folder 定义、`SHGetKnownFolderPath`/`SHSetKnownFolderPath` 封装、路径词法清理、嵌套/盘符/空间预检、事务式搬移与回滚核心、默认根目录选择及单元测试。
+- `src/icon.rs`：纯 Rust SDF + 4×4 超采样的应用图标渲染（蓝底圆角方块 + 白色文件夹 + 绿色迁移箭头徽章），同时供 `build.rs` 生成 `.ico` 和运行时窗口/任务栏图标调用，保证两处图标完全一致。
 - `src/main.rs`：egui 界面（自定义标题栏、六行文件夹卡片、确认/结果/关于弹窗）、后台工作线程与 channel 消息泵、系统版本读取（`RtlGetVersion` 与注册表）、初始居中与 Win11 圆角设置。
 - `build.rs`：纯 Rust 生成多尺寸图标 `.ico` 与 `.rc` 版本资源，并调用 `windres` 或 `rc.exe` 链接进 EXE。

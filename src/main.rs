@@ -958,29 +958,7 @@ fn norm_str(s: &str) -> String {
 
 fn make_icon() -> Arc<egui::IconData> {
     let size = 64u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            // 圆角蓝底
-            let cx = x as i32 - 32;
-            let cy = y as i32 - 32;
-            let in_round = cx.abs() <= 28 && cy.abs() <= 28 || (cx.abs() <= 24 && cy.abs() <= 28) || (cx.abs() <= 28 && cy.abs() <= 24);
-            if in_round {
-                rgba[idx] = 0x25;
-                rgba[idx + 1] = 0x63;
-                rgba[idx + 2] = 0xEB;
-                rgba[idx + 3] = 0xFF;
-            }
-            // 白色文件夹
-            if (14..=24).contains(&x) && (21..=27).contains(&y) || (11..=52).contains(&x) && (25..=45).contains(&y) {
-                rgba[idx] = 0xFF;
-                rgba[idx + 1] = 0xFF;
-                rgba[idx + 2] = 0xFF;
-                rgba[idx + 3] = 0xFF;
-            }
-        }
-    }
+    let rgba = pft_win11::icon::render_rgba(size as usize);
     Arc::new(egui::IconData { rgba, width: size, height: size })
 }
 
