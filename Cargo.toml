@@ -1,6 +1,6 @@
 [package]
 name = "pftool"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "个人文件夹转移工具 (PftTool)：Rust 编写的 Windows 10/11 六个常用个人文件夹安全迁移工具"
 authors = ["iceshell"]

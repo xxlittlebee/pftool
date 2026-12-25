@@ -6,13 +6,13 @@
 
 - **项目主页**：https://github.com/xxlittlebee/pftool
 - **作者**：iceshell
-- **版本**：v1.1.1（发布日期：2026-12-25）
+- **版本**：v1.2.0（发布日期：2026-12-25）
 - **开源协议**：[MIT License](LICENSE)
 
 ## 直接下载（免编译）
 
 - 最新正式版 Release：https://github.com/xxlittlebee/pftool/releases/latest
-- `pftool-1.1.1.exe` 直链：https://github.com/xxlittlebee/pftool/releases/download/v1.1.1/pftool-1.1.1.exe
+- `pftool-1.2.0.exe` 直链：https://github.com/xxlittlebee/pftool/releases/download/v1.2.0/pftool-1.2.0.exe
 
 ## 系统支持与运行环境
 
@@ -28,7 +28,8 @@
 3. **两种工作模式**：勾选「转移现有文件」时会真正搬移数据；取消勾选则**只修改系统指向**、原位置文件保持不动。当某行目标与当前位置相同时，会标记「位置相同」并自动跳过。
 4. **填入 Windows 默认位置（两步安全改回）**：点击「恢复 Windows 默认」只把上方目标根目录改为当前用户目录（`%USERPROFILE%`，如 `C:\Users\<你>`），下方勾选卡片的目标地址框同步变为 `Desktop`、`Documents` 等系统默认位置（此步不修改系统、不搬动文件）；核对无误后点击「开始转移所选」，走与正常迁移一致的整批预检与安全搬移流程统一改回。
 5. **独立「重启资源管理器」按钮**：关闭并重新拉起 `explorer.exe`，带二次确认，不强制注销系统。
-6. **现代化纯 Rust 自绘界面**：与窗口融为一体的自定义标题栏、无缝圆角卡片、像素级对齐的双列地址框、深色滚动日志面板、自适应剩余高度的日志区、创建即居中（无先闪到左上角再移动的过程），右上角 `ⓘ` 按钮可查看「关于」信息（作者、协议、项目主页链接、发布日期）。
+6. **现代化纯 Rust 自绘界面**：与窗口融为一体的自定义标题栏、无缝圆角卡片（六张卡片直接使用 `imageres.dll` 系统原生彩色图标）、深色滚动日志面板、创建即居中，右上角 `ⓘ` 按钮可查看「关于」信息（作者、协议、项目主页链接、发布日期）。
+7. **自定义个人根目录图标与显示名（v1.2.0 新增）**：可单独给当前电脑已生效的个人文件夹根目录设置自定义图标或显示名称（默认显示名「个人」，与系统「桌面」显示中文名同理，只改 `desktop.ini` 的 `LocalizedResourceName` / `IconResource`，不影响真实英文路径）。图标使用 `%SystemRoot%\System32\imageres.dll` 便携写法，换电脑或 Win10 也能读取；若勾选图标选项后再点「开始转移」，待所有勾选文件夹迁移全部成功后，会自动给迁移后的新个人根目录加上所选图标。
 
 ## 安全设计（为什么比老 pft 稳）
 
@@ -79,11 +80,13 @@ cargo build --release
 
 ### 测试说明
 
-`cargo test --lib` 运行 6 个单元测试（5 个在 `src/core.rs` 中验证「改指向失败回滚」「合并复制失败保留源文件」「验证成功后才清理源」等逻辑，全部在系统临时目录使用模拟文件与闭包执行；1 个在 `src/icon.rs` 中验证图标内部像素完全不透明），**不会修改或移动你电脑真实的桌面/文档文件夹**。
+`cargo test --lib` 运行 9 个单元测试（5 个在 `src/core.rs` 中验证「改指向失败回滚」「合并复制失败保留源文件」「验证成功后才清理源」等逻辑，3 个在 `src/folder_icon.rs` 中验证 `desktop.ini` 读写与图标路径便携转换，1 个在 `src/icon.rs` 中验证图标像素不透明），全部在临时目录模拟执行，**不会修改或移动你电脑真实的桌面/文档文件夹**。
 
 ## 源码结构
 
+- `src/lib.rs`：库模块导出（供 `src/main.rs` 与单元测试复用 `core`、`icon`、`folder_icon`）。
 - `src/core.rs`：六个 Known Folder 定义、`SHGetKnownFolderPath`/`SHSetKnownFolderPath` 封装、路径词法清理、嵌套/盘符/空间预检、事务式搬移与回滚核心、默认根目录选择及单元测试。
+- `src/folder_icon.rs`：个人根目录自定义图标与显示名（`desktop.ini` 读写、`IconResource` 写入自动转为 `%SystemRoot%` 便携形式、`SHChangeNotify` 刷新通知、图标提取与缓存源处理）及单元测试。
 - `src/icon.rs`：纯 Rust SDF + 4×4 超采样的应用图标渲染（蓝底圆角方块 + 白色文件夹 + 绿色迁移箭头徽章），同时供 `build.rs` 生成 `.ico` 和运行时窗口/任务栏图标调用，保证两处图标完全一致。
-- `src/main.rs`：egui 界面（自定义标题栏、六行文件夹卡片、确认/结果/关于弹窗）、后台工作线程与 channel 消息泵、系统版本读取（`RtlGetVersion` 与注册表）、初始居中与 Win11 圆角设置。
+- `src/main.rs`：egui 界面（自定义标题栏、六卡片原生图标布局、自定义图标/显示名行与图标选择弹窗、确认/结果/关于弹窗）、后台工作线程与 channel 消息泵、系统版本读取（`RtlGetVersion` 与注册表）、初始居中与 Win11 圆角设置。
 - `build.rs`：纯 Rust 生成多尺寸图标 `.ico` 与 `.rc` 版本资源，并调用 `windres` 或 `rc.exe` 链接进 EXE。
