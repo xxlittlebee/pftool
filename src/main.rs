@@ -53,8 +53,8 @@ struct PftApp {
     specs: Vec<core::FolderSpec>,
     current: Vec<Option<String>>,
     selected: [bool; 6],
-    targets: Vec<String>,
     base_root: String,
+    root_touched: bool,
     move_files: bool,
     logs: Vec<LogItem>,
     tx: Sender<BgEvent>,
@@ -67,7 +67,6 @@ struct PftApp {
     confirm: Option<ConfirmKind>,
     result_popup: Option<(bool, String)>,
     show_about: bool,
-    maximized: bool,
     dwm_init: bool,
     icon_tex: egui::TextureHandle,
 }
@@ -88,10 +87,6 @@ impl PftApp {
             .map(|d| core::default_base_root(std::path::Path::new(d)))
             .unwrap_or_else(|| PathBuf::from("D:\\UserData"));
         let base_root = base.to_string_lossy().to_string();
-        let targets = specs
-            .iter()
-            .map(|s| core::target_path_for(&base, s).to_string_lossy().to_string())
-            .collect();
 
         let (tx, rx) = channel();
         let raw_icon = pft_win11::icon::render_rgba(128);
@@ -104,8 +99,8 @@ impl PftApp {
             specs,
             current,
             selected: [true; 6],
-            targets,
             base_root,
+            root_touched: false,
             move_files: true,
             logs: Vec::new(),
             tx,
@@ -118,7 +113,6 @@ impl PftApp {
             confirm: None,
             result_popup: None,
             show_about: false,
-            maximized: false,
             dwm_init: false,
             icon_tex,
         };
@@ -166,19 +160,24 @@ impl PftApp {
         self.push_log("已刷新当前系统路径。", TEXT_MUTED);
     }
 
-    fn apply_base_to_rows(&mut self) {
-        let base = PathBuf::from(self.base_root.trim());
-        if self.base_root.trim().is_empty() {
-            return;
+    fn derived_targets(&self) -> Vec<String> {
+        let root = self.base_root.trim();
+        if root.is_empty() {
+            return self.specs.iter().map(|_| String::new()).collect();
         }
-        for (i, s) in self.specs.iter().enumerate() {
-            self.targets[i] = core::target_path_for(&base, s).to_string_lossy().to_string();
-        }
-        self.push_log(format!("已把统一根目录 {} 应用到六行。", base.display()), ACCENT);
+        let base = PathBuf::from(root);
+        self.specs
+            .iter()
+            .map(|s| core::target_path_for(&base, s).to_string_lossy().to_string())
+            .collect()
     }
 
     fn start_worker(&mut self, is_restore: bool) {
         if self.running {
+            return;
+        }
+        if !is_restore && self.base_root.trim().is_empty() {
+            self.push_log("目标根目录为空，请先填写或点击「浏览…」选择目标根目录。", AMBER);
             return;
         }
         let chosen: Vec<usize> = (0..6).filter(|&i| self.selected[i]).collect();
@@ -193,7 +192,8 @@ impl PftApp {
         self.push_log(self.status_text.clone(), ACCENT);
 
         let specs: Vec<core::FolderSpec> = chosen.iter().map(|&i| self.specs[i].clone_spec()).collect();
-        let targets: Vec<PathBuf> = chosen.iter().map(|&i| PathBuf::from(&self.targets[i])).collect();
+        let derived = self.derived_targets();
+        let targets: Vec<PathBuf> = chosen.iter().map(|&i| PathBuf::from(&derived[i])).collect();
         let move_files = self.move_files;
         let tx = self.tx.clone();
         let ctx = self.ctx_handle.clone();
@@ -350,7 +350,7 @@ fn card_frame() -> egui::Frame {
         .fill(Color32::WHITE)
         .stroke(Stroke::new(1.0, BORDER))
         .rounding(egui::Rounding::same(12.0))
-        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
 }
 
 impl eframe::App for PftApp {
@@ -362,60 +362,69 @@ impl eframe::App for PftApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(18.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 4.0, bottom: 12.0 }))
             .show(ctx, |ui| {
-                // 一体化自定义标题栏（与界面背景同色，融合为一体）
-                let (band, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
-                let btn_y = band.top() + 6.0;
-                let close_r = egui::Rect::from_min_size(egui::pos2(band.right() - 42.0, btn_y), egui::vec2(40.0, 38.0));
-                let max_r = egui::Rect::from_min_size(egui::pos2(band.right() - 84.0, btn_y), egui::vec2(40.0, 38.0));
-                let min_r = egui::Rect::from_min_size(egui::pos2(band.right() - 126.0, btn_y), egui::vec2(40.0, 38.0));
-                let info_r = egui::Rect::from_min_size(egui::pos2(min_r.left() - 40.0, btn_y), egui::vec2(34.0, 38.0));
+                // 一体化超紧凑自定义标题栏（顶部贴边、单行图标 + 名称 + 小版本号）
+                let (band, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::hover());
+                let cy = band.center().y;
+                // 统一以 cy 为垂直中心线排布：状态胶囊、关于、最小化、关闭（无最大化）
+                let close_r = egui::Rect::from_center_size(egui::pos2(band.right() - 18.0, cy), egui::vec2(36.0, 32.0));
+                let min_r = egui::Rect::from_center_size(egui::pos2(close_r.left() - 20.0, cy), egui::vec2(36.0, 32.0));
+                let info_r = egui::Rect::from_center_size(egui::pos2(min_r.left() - 24.0, cy), egui::vec2(32.0, 32.0));
 
-                // 状态胶囊（放在最小化按钮左侧，不与标题文字重叠）
-                let pw = (self.status_text.chars().count() as f32 * 13.0 + 36.0).clamp(86.0, 190.0);
-                let pill_r = egui::Rect::from_min_size(egui::pos2(info_r.left() - pw - 10.0, btn_y + 4.0), egui::vec2(pw, 30.0));
+                let st_font = egui::FontId::proportional(12.0);
+                let st_w = ui.painter().layout_no_wrap(self.status_text.clone(), st_font.clone(), TEXT_DARK).size().x;
+                let pw = st_w + 36.0;
+                let pill_r = egui::Rect::from_center_size(egui::pos2(info_r.left() - 10.0 - pw / 2.0, cy), egui::vec2(pw, 24.0));
 
-                // 左侧可拖动区域（到右侧按钮组之前为止，避免点按钮误拖窗口）
-                let drag_r = egui::Rect::from_min_max(band.left_top(), egui::pos2(pill_r.left() - 10.0, band.bottom()));
+                // 左侧可拖动区域（到状态胶囊之前为止，避免误点按钮）
+                let drag_r = egui::Rect::from_min_max(band.left_top(), egui::pos2(pill_r.left() - 8.0, band.bottom()));
                 let drag_resp = ui.interact(drag_r, egui::Id::new("seamless_titlebar_drag"), egui::Sense::drag());
                 if drag_resp.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if drag_resp.double_clicked() {
-                    self.maximized = !self.maximized;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
-                }
-                ui.allocate_ui_at_rect(drag_r, |ui| {
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(2.0);
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                        draw_app_icon(ui.painter(), rect, &self.icon_tex);
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.add_space(1.0);
-                            ui.label(RichText::new("个人文件夹转移工具").size(19.0).strong().color(TEXT_DARK));
-                            ui.label(RichText::new(&self.subtitle).size(11.5).color(TEXT_MUTED));
-                        });
-                    });
-                });
 
-                ui.allocate_ui_at_rect(pill_r, |ui| {
-                    egui::Frame::none()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .rounding(egui::Rounding::same(15.0))
-                        .inner_margin(egui::Margin::symmetric(11.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                ui.painter().circle_filled(r.center(), 4.5, if self.running { AMBER } else { GREEN });
-                                ui.label(RichText::new(&self.status_text).size(12.0).color(TEXT_DARK));
-                            });
-                        });
-                });
+                // 图标（居中于标题栏带）
+                let icon_rect = egui::Rect::from_center_size(egui::pos2(band.left() + 20.0, band.center().y), egui::vec2(34.0, 34.0));
+                draw_app_icon(ui.painter(), icon_rect, &self.icon_tex);
+
+                // 标题 + 紧跟其后的灰色小版本号
+                let title_str = "个人文件夹转移工具";
+                let title_font = egui::FontId::proportional(17.0);
+                let title_w = ui.painter().layout_no_wrap(title_str.to_string(), title_font.clone(), TEXT_DARK).size().x;
+                ui.painter().text(
+                    egui::pos2(band.left() + 42.0, band.top() + 13.0),
+                    egui::Align2::LEFT_CENTER,
+                    title_str,
+                    title_font,
+                    TEXT_DARK,
+                );
+                ui.painter().text(
+                    egui::pos2(band.left() + 42.0 + title_w + 8.0, band.top() + 13.5),
+                    egui::Align2::LEFT_CENTER,
+                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                    egui::FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+                ui.painter().text(
+                    egui::pos2(band.left() + 42.0, band.top() + 33.5),
+                    egui::Align2::LEFT_CENTER,
+                    &self.subtitle,
+                    egui::FontId::proportional(10.5),
+                    TEXT_MUTED,
+                );
+
+                // 状态胶囊：纯绘制方式严格居中于 cy（与右侧按钮中心线完全一致）
+                ui.painter().rect_filled(pill_r, 12.0, Color32::WHITE);
+                ui.painter().rect_stroke(pill_r, 12.0, Stroke::new(1.0, BORDER));
+                ui.painter().circle_filled(egui::pos2(pill_r.left() + 13.0, cy), 4.2, if self.running { AMBER } else { GREEN });
+                ui.painter().text(
+                    egui::pos2(pill_r.left() + 24.0, cy),
+                    egui::Align2::LEFT_CENTER,
+                    &self.status_text,
+                    st_font,
+                    TEXT_DARK,
+                );
 
                 // 关于按钮（ⓘ，矢量绘制圆环+i，悬停浅灰圆角背景）
                 let info_resp = ui.interact(info_r, egui::Id::new("tb_about"), egui::Sense::click()).on_hover_text("关于本软件");
@@ -431,29 +440,19 @@ impl eframe::App for PftApp {
                     self.show_about = true;
                 }
 
-                // 最小化 / 最大化 / 关闭 自绘按钮
+                // 最小化 / 关闭 自绘按钮（不含最大化，图标中心与状态胶囊同为 cy）
                 let min_resp = ui.interact(min_r, egui::Id::new("tb_min"), egui::Sense::click());
-                let max_resp = ui.interact(max_r, egui::Id::new("tb_max"), egui::Sense::click());
                 let close_resp = ui.interact(close_r, egui::Id::new("tb_close"), egui::Sense::click());
-                for (r, resp, kind) in [(min_r, &min_resp, 0u8), (max_r, &max_resp, 1u8), (close_r, &close_resp, 2u8)] {
+                for (r, resp, kind) in [(min_r, &min_resp, 0u8), (close_r, &close_resp, 1u8)] {
                     if resp.hovered() {
-                        let bg = if kind == 2 { Color32::from_rgb(0xE8, 0x11, 0x23) } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) };
-                        ui.painter().rect_filled(r, 8.0, bg);
+                        let bg = if kind == 1 { Color32::from_rgb(0xE8, 0x11, 0x23) } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) };
+                        ui.painter().rect_filled(r, 7.0, bg);
                     }
-                    let ink = if kind == 2 && resp.hovered() { Color32::WHITE } else { TEXT_DARK };
+                    let ink = if kind == 1 && resp.hovered() { Color32::WHITE } else { TEXT_DARK };
                     let c = r.center();
                     let st = Stroke::new(1.35, ink);
                     match kind {
                         0 => { ui.painter().line_segment([egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x + 6.0, c.y)], st); }
-                        1 => {
-                            if self.maximized {
-                                ui.painter().rect_stroke(egui::Rect::from_center_size(egui::pos2(c.x - 2.0, c.y - 2.0), egui::vec2(9.0, 9.0)), 1.5, st);
-                                ui.painter().line_segment([egui::pos2(c.x - 5.0, c.y - 6.0), egui::pos2(c.x + 5.0, c.y - 6.0)], st);
-                                ui.painter().line_segment([egui::pos2(c.x + 5.0, c.y - 6.0), egui::pos2(c.x + 5.0, c.y - 1.0)], st);
-                            } else {
-                                ui.painter().rect_stroke(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)), 1.5, st);
-                            }
-                        }
                         _ => {
                             ui.painter().line_segment([egui::pos2(c.x - 5.0, c.y - 5.0), egui::pos2(c.x + 5.0, c.y + 5.0)], st);
                             ui.painter().line_segment([egui::pos2(c.x - 5.0, c.y + 5.0), egui::pos2(c.x + 5.0, c.y - 5.0)], st);
@@ -463,175 +462,155 @@ impl eframe::App for PftApp {
                 if min_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if max_resp.clicked() {
-                    self.maximized = !self.maximized;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
-                }
                 if close_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
-                // 统一目标根目录卡片
+                // 统一目标根目录卡片（唯一可编辑地址框）
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("统一目标根目录").size(14.0).strong());
-                        ui.label(RichText::new("填好后点右侧应用按钮，一键同步").size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("目标根目录").size(14.0).strong());
+                        ui.label(RichText::new("将生成 Desktop 等 6 个英文子目录；选定路径后下方勾选行显示目标位置").size(12.0).color(TEXT_MUTED));
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.horizontal(|ui| {
-                        let btn_w = 218.0;
+                        let btn_w = 100.0;
                         let edit_w = (ui.available_width() - btn_w - 12.0).max(200.0);
                         ui.add_enabled_ui(!self.running, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.base_root).desired_width(edit_w).font(egui::FontId::proportional(13.5)));
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.base_root).desired_width(edit_w).font(egui::FontId::proportional(13.5)));
+                            if r.changed() {
+                                self.root_touched = true;
+                            }
                             ui.add_space(4.0);
                             if ui.add_sized([92.0, 32.0], egui::Button::new("浏览…").fill(Color32::from_rgb(0xF1, 0xF5, 0xF9))).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.base_root = dir.to_string_lossy().to_string();
+                                    self.root_touched = true;
                                 }
-                            }
-                            if ui.add_sized([96.0, 32.0], egui::Button::new(RichText::new("应用").color(ACCENT)).fill(Color32::from_rgb(0xEF, 0xF6, 0xFF))).clicked() {
-                                self.apply_base_to_rows();
                             }
                         });
                     });
+                    if self.base_root.trim().is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("请先填写上方目标根目录，或点击「浏览…」选择文件夹").size(12.0).color(AMBER));
+                    }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
-                // 六行文件夹卡片
-                for i in 0..6 {
-                    egui::Frame::none()
-                        .fill(if self.selected[i] { Color32::WHITE } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) })
-                        .stroke(Stroke::new(1.0, if self.selected[i] { Color32::from_rgb(0xBF, 0xDB, 0xFE) } else { BORDER }))
-                        .rounding(egui::Rounding::same(10.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let (rr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
-                            let cy = rr.center().y;
+                // 双列（2 列 × 3 行）紧凑文件夹卡片：每格仅显示读出的当前系统路径
+                let derived = self.derived_targets();
+                for row in 0..3 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let card_w = ((ui.available_width() - 10.0) / 2.0).max(240.0);
+                        let inner_w = card_w - 20.0;
+                        for col in 0..2 {
+                            let i = row * 2 + col;
+                            egui::Frame::none()
+                                .fill(if self.selected[i] { Color32::WHITE } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) })
+                                .stroke(Stroke::new(1.0, if self.selected[i] { Color32::from_rgb(0xBF, 0xDB, 0xFE) } else { BORDER }))
+                                .rounding(egui::Rounding::same(10.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    let (rr, _) = ui.allocate_exact_size(egui::vec2(inner_w, 48.0), egui::Sense::hover());
+                                    let cy = rr.center().y;
 
-                            // 勾选框
-                            let cb_r = egui::Rect::from_center_size(egui::pos2(rr.left() + 10.0, cy), egui::vec2(20.0, 20.0));
-                            ui.allocate_ui_at_rect(cb_r, |ui| {
-                                ui.add_enabled_ui(!self.running, |ui| { ui.checkbox(&mut self.selected[i], ""); });
-                            });
+                                    // 勾选框
+                                    let cb_r = egui::Rect::from_center_size(egui::pos2(rr.left() + 10.0, cy), egui::vec2(20.0, 20.0));
+                                    ui.allocate_ui_at_rect(cb_r, |ui| {
+                                        ui.add_enabled_ui(!self.running, |ui| { ui.checkbox(&mut self.selected[i], ""); });
+                                    });
 
-                            // 彩色文件夹图标
-                            let br = egui::Rect::from_center_size(egui::pos2(rr.left() + 48.0, cy), egui::vec2(38.0, 38.0));
-                            ui.painter().rect_filled(br, 9.0, BADGES[i].0);
-                            draw_folder_icon(ui.painter(), br.shrink(6.0), BADGES[i].1);
+                                    // 彩色文件夹图标
+                                    let br = egui::Rect::from_center_size(egui::pos2(rr.left() + 38.0, cy), egui::vec2(32.0, 32.0));
+                                    ui.painter().rect_filled(br, 8.0, BADGES[i].0);
+                                    draw_folder_icon(ui.painter(), br.shrink(5.0), BADGES[i].1);
 
-                            // 文件夹名称（中文 + 英文）
-                            let name_x = rr.left() + 76.0;
-                            ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 20.0), egui::vec2(90.0, 20.0)), |ui| {
-                                ui.label(RichText::new(self.specs[i].label).size(15.0).strong());
-                            });
-                            ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(90.0, 16.0)), |ui| {
-                                ui.label(RichText::new(self.specs[i].folder_name).size(11.0).color(TEXT_MUTED));
-                            });
+                                    // 文件夹名称（中文 + 英文）
+                                    let name_x = rr.left() + 62.0;
+                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 18.0), egui::vec2(70.0, 20.0)), |ui| {
+                                        ui.label(RichText::new(self.specs[i].label).size(14.0).strong());
+                                    });
+                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(70.0, 16.0)), |ui| {
+                                        ui.label(RichText::new(self.specs[i].folder_name).size(10.0).color(TEXT_MUTED));
+                                    });
 
-                            // 严格统一的垂直基准：标题顶 Y = rr.top()+5，框顶 Y = rr.top()+24，框高 28
-                            let label_y = rr.top() + 5.0;
-                            let box_top = rr.top() + 24.0;
-                            let box_h = 28.0;
-                            let cur_x = rr.left() + 174.0;
-                            let cur_w = 340.0;
-                            let cur_box = egui::Rect::from_min_size(egui::pos2(cur_x, box_top), egui::vec2(cur_w, box_h));
-
-                            ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(cur_x, label_y), egui::vec2(cur_w, 16.0)), |ui| {
-                                ui.label(RichText::new("当前系统位置").size(10.5).color(TEXT_MUTED));
-                            });
-                            ui.painter().rect_filled(cur_box, 7.0, Color32::from_rgb(0xF8, 0xFA, 0xFC));
-                            ui.painter().rect_stroke(cur_box, 7.0, Stroke::new(1.0, BORDER));
-                            let (txt, col) = match &self.current[i] {
-                                Some(p) => (p.clone(), TEXT_DARK),
-                                None => ("读取失败（可点下方刷新重试）".to_string(), RED),
-                            };
-                            let clip_painter = ui.painter().with_clip_rect(cur_box.shrink2(egui::vec2(8.0, 0.0)));
-                            clip_painter.text(
-                                egui::pos2(cur_box.left() + 9.0, cur_box.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                txt,
-                                egui::FontId::monospace(12.0),
-                                col,
-                            );
-
-                            // 箭头（与两个框同一中心线）
-                            let arrow_x = cur_box.right() + 20.0;
-                            ui.painter().text(
-                                egui::pos2(arrow_x, cy + 8.0),
-                                egui::Align2::CENTER_CENTER,
-                                "→",
-                                egui::FontId::proportional(16.0),
-                                TEXT_MUTED,
-                            );
-
-                            // 目标位置列：标签与框体与左侧完全同 Y、同高
-                            let target_x = arrow_x + 26.0;
-                            let target_w = (rr.right() - 104.0 - target_x).max(180.0);
-                            let target_box = egui::Rect::from_min_size(egui::pos2(target_x, box_top), egui::vec2(target_w, box_h));
-                            ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(target_x, label_y), egui::vec2(target_w, 16.0)), |ui| {
-                                ui.label(RichText::new("目标位置（可单独修改）").size(10.5).color(TEXT_MUTED));
-                            });
-                            ui.painter().rect_filled(target_box, 7.0, Color32::from_rgb(0xF8, 0xFA, 0xFC));
-                            ui.painter().rect_stroke(target_box, 7.0, Stroke::new(1.0, BORDER));
-                            ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(target_x, box_top + 1.5), egui::vec2(target_w, box_h - 1.5)), |ui| {
-                                ui.add_enabled_ui(!self.running && self.selected[i], |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.targets[i])
-                                            .frame(false)
-                                            .margin(egui::Margin::symmetric(8.0, 6.0))
-                                            .font(egui::FontId::monospace(12.0)),
+                                    // 路径框：未选目标前显示当前系统位置；上方选定路径后，已勾选行实时显示目标位置
+                                    let box_x = rr.left() + 138.0;
+                                    let box_w = (rr.right() - 6.0 - box_x).max(150.0);
+                                    let cur_box = egui::Rect::from_center_size(egui::pos2(box_x + box_w / 2.0, cy), egui::vec2(box_w, 30.0));
+                                    ui.painter().rect_filled(cur_box, 7.0, Color32::from_rgb(0xF8, 0xFA, 0xFC));
+                                    ui.painter().rect_stroke(cur_box, 7.0, Stroke::new(1.0, BORDER));
+                                    let show_target = self.root_touched && self.selected[i] && !derived[i].is_empty();
+                                    let cur_full = self.current[i].clone().unwrap_or_else(|| "读取失败（可点刷新重试）".to_string());
+                                    let (txt, col) = if show_target {
+                                        (derived[i].clone(), ACCENT)
+                                    } else {
+                                        (cur_full.clone(), if self.selected[i] { TEXT_DARK } else { TEXT_MUTED })
+                                    };
+                                    let clip_painter = ui.painter().with_clip_rect(cur_box.shrink2(egui::vec2(8.0, 0.0)));
+                                    clip_painter.text(
+                                        egui::pos2(cur_box.left() + 9.0, cur_box.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        txt,
+                                        egui::FontId::monospace(12.0),
+                                        col,
                                     );
-                                });
-                            });
 
-                            // 右侧状态胶囊（固定位置）
-                            let same = self.current[i].as_deref().map(|c| norm_str(c) == norm_str(&self.targets[i])).unwrap_or(false);
-                            let (tag, bg_c, fg_c) = if !self.selected[i] {
-                                ("未选择", Color32::from_rgb(0xF1, 0xF5, 0xF9), TEXT_MUTED)
-                            } else if same {
-                                ("位置相同", Color32::from_rgb(0xF1, 0xF5, 0xF9), TEXT_MUTED)
-                            } else if self.move_files {
-                                ("转移文件", Color32::from_rgb(0xDC, 0xFC, 0xE7), GREEN)
-                            } else {
-                                ("仅改指向", Color32::from_rgb(0xEF, 0xF6, 0xFF), ACCENT)
-                            };
-                            let tag_r = egui::Rect::from_center_size(egui::pos2(rr.right() - 46.0, cy), egui::vec2(76.0, 26.0));
-                            ui.painter().rect_filled(tag_r, 12.0, bg_c);
-                            ui.painter().text(tag_r.center(), egui::Align2::CENTER_CENTER, tag, egui::FontId::proportional(11.0), fg_c);
-                        });
+
+                                    // 悬停路径框可查看完整当前位置与目标位置
+                                    let tgt_tip = if derived[i].is_empty() {
+                                        "（请先在上方填写目标根目录）".to_string()
+                                    } else {
+                                        derived[i].clone()
+                                    };
+                                    ui.interact(cur_box, egui::Id::new(("cur_path_box", i)), egui::Sense::hover())
+                                        .on_hover_text(format!("当前系统位置：{}\n迁移后目标：{}", cur_full, tgt_tip));
+                                });
+                        }
+                    });
                     ui.add_space(6.0);
                 }
 
                 ui.add_space(2.0);
-                // 操作栏
+                // 操作栏（两行排布，适配紧凑窗口宽度）
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.move_files, RichText::new("转移现有文件（先复制验证，确认改指向成功后再清源）").size(12.5));
-                        ui.add_space(4.0);
-                        ui.small_button("全选").clicked().then(|| self.selected = [true; 6]);
-                        ui.small_button("清空").clicked().then(|| self.selected = [false; 6]);
-                        if ui.small_button("刷新路径").clicked() && !self.running {
-                            self.refresh_paths();
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!self.running, egui::Button::new("刷新路径").small()).clicked() {
+                                self.refresh_paths();
+                            }
+                            if ui.add_enabled(!self.running, egui::Button::new("清空").small()).clicked() {
+                                self.selected = [false; 6];
+                            }
+                            if ui.add_enabled(!self.running, egui::Button::new("全选").small()).clicked() {
+                                self.selected = [true; 6];
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("开始转移后会在确认弹窗中逐项列出目标路径").size(11.5).color(TEXT_MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let count = self.selected.iter().filter(|&&b| b).count();
-                            let main_btn = egui::Button::new(RichText::new(format!("开始转移所选 ({})", count)).size(14.5).strong().color(Color32::WHITE))
+                            let main_btn = egui::Button::new(RichText::new(format!("开始转移所选 ({})", count)).size(14.0).strong().color(Color32::WHITE))
                                 .fill(if self.running { TEXT_MUTED } else { ACCENT })
                                 .rounding(9.0)
-                                .min_size(egui::vec2(168.0, 40.0));
-                            if ui.add_enabled(!self.running, main_btn).on_hover_text("执行完整预检，预检有任何问题都不会动文件").clicked() {
+                                .min_size(egui::vec2(160.0, 36.0));
+                            if ui.add_enabled(!self.running && !self.base_root.trim().is_empty(), main_btn).on_hover_text("执行完整预检，预检有任何问题都不会动文件").clicked() {
                                 self.confirm = Some(ConfirmKind::Transfer);
                             }
-                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(13.0).color(TEXT_DARK)).min_size(egui::vec2(138.0, 40.0)).rounding(9.0)).clicked() {
+                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(12.5).color(TEXT_DARK)).min_size(egui::vec2(132.0, 36.0)).rounding(9.0)).clicked() {
                                 self.confirm = Some(ConfirmKind::Restore);
                             }
-                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("重启资源管理器").size(12.5).color(AMBER)).min_size(egui::vec2(112.0, 40.0)).rounding(9.0)).clicked() {
+                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("重启资源管理器").size(12.0).color(AMBER)).min_size(egui::vec2(110.0, 36.0)).rounding(9.0)).clicked() {
                                 self.confirm = Some(ConfirmKind::RestartExplorer);
                             }
                         });
@@ -714,7 +693,7 @@ impl PftApp {
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
                             ui.label(RichText::new("个人文件夹转移工具").size(17.0).strong().color(TEXT_DARK));
-                            ui.label(RichText::new("Personal Folder Transfer Tool · v1.0.0").size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(format!("Personal Folder Transfer Tool · v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(TEXT_MUTED));
                         });
                     });
                     ui.add_space(14.0);
@@ -767,6 +746,7 @@ impl PftApp {
                 ConfirmKind::RestartExplorer => "重启 Windows 资源管理器？",
             };
             let mut action: Option<bool> = None; // Some(true)=确认 Some(false)=取消
+            let derived_targets = self.derived_targets();
             egui::Window::new(RichText::new(title).size(16.0).strong())
                 .collapsible(false)
                 .resizable(false)
@@ -782,7 +762,7 @@ impl PftApp {
                             ui.add_space(6.0);
                             for i in 0..6 {
                                 if self.selected[i] {
-                                    ui.label(RichText::new(format!("• {}  →  {}", self.specs[i].label, self.targets[i])).size(12.5));
+                                    ui.label(RichText::new(format!("• {}  →  {}", self.specs[i].label, derived_targets[i])).size(12.5));
                                 }
                             }
                         }
@@ -965,10 +945,6 @@ fn os_subtitle() -> String {
         .replace("  ", " ")
 }
 
-fn norm_str(s: &str) -> String {
-    s.trim().trim_end_matches('\\').to_lowercase().replace('/', "\\")
-}
-
 fn make_icon() -> Arc<egui::IconData> {
     let size = 64u32;
     let rgba = pft_win11::icon::render_rgba(size as usize);
@@ -1033,8 +1009,8 @@ fn initial_center_logical() -> (f32, f32) {
                 if GetMonitorInfoW(mon, &mut mi) != 0 {
                     let mw = (mi.rcWork.right - mi.rcWork.left) as f32;
                     let mh = (mi.rcWork.bottom - mi.rcWork.top) as f32;
-                    let phys_w = 1080.0 * scale;
-                    let phys_h = 940.0 * scale;
+                    let phys_w = 900.0 * scale;
+                    let phys_h = 600.0 * scale;
                     let px = mi.rcWork.left as f32 + (mw - phys_w) / 2.0;
                     let py = mi.rcWork.top as f32 + (mh - phys_h) / 2.0;
                     return (px / scale, py / scale);
@@ -1049,8 +1025,8 @@ fn main() -> eframe::Result<()> {
     let (init_x, init_y) = initial_center_logical();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 940.0])
-            .with_min_inner_size([960.0, 880.0])
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([860.0, 560.0])
             .with_position(egui::pos2(init_x, init_y))
             .with_decorations(false)
             .with_title("个人文件夹转移工具")
