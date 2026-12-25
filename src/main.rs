@@ -69,6 +69,7 @@ struct PftApp {
     show_about: bool,
     maximized: bool,
     dwm_init: bool,
+    icon_tex: egui::TextureHandle,
 }
 
 impl PftApp {
@@ -93,6 +94,12 @@ impl PftApp {
             .collect();
 
         let (tx, rx) = channel();
+        let raw_icon = pft_win11::icon::render_rgba(128);
+        let icon_tex = cc.egui_ctx.load_texture(
+            "pft_app_icon",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &raw_icon),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             specs,
             current,
@@ -113,6 +120,7 @@ impl PftApp {
             show_about: false,
             maximized: false,
             dwm_init: false,
+            icon_tex,
         };
         app.push_log("已加载六个常用文件夹，默认全部勾选（基于系统 Known Folder 接口）。", ACCENT);
         app
@@ -330,6 +338,13 @@ fn draw_folder_icon(painter: &egui::Painter, r: egui::Rect, color: Color32) {
     painter.rect_filled(body, 3.5, color);
 }
 
+// 绘制应用图标：图标蓝底本体占 64 画布中的 52px，外扩绘制框使蓝底尺寸恰好等于目标 rect
+fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect, tex: &egui::TextureHandle) {
+    let draw_r = egui::Rect::from_center_size(rect.center(), rect.size() * (64.0 / 52.0));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(tex.id(), draw_r, uv, Color32::WHITE);
+}
+
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(Color32::WHITE)
@@ -376,8 +391,7 @@ impl eframe::App for PftApp {
                     ui.horizontal(|ui| {
                         ui.add_space(2.0);
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 10.0, ACCENT);
-                        draw_folder_icon(ui.painter(), rect, Color32::WHITE);
+                        draw_app_icon(ui.painter(), rect, &self.icon_tex);
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.add_space(1.0);
@@ -696,8 +710,7 @@ impl PftApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 11.0, ACCENT);
-                        draw_folder_icon(ui.painter(), rect, Color32::WHITE);
+                        draw_app_icon(ui.painter(), rect, &self.icon_tex);
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
                             ui.label(RichText::new("个人文件夹转移工具").size(17.0).strong().color(TEXT_DARK));
