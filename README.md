@@ -9,6 +9,11 @@
 - **版本**：v1.0.0（发布日期：2026-12-25）
 - **开源协议**：[MIT License](LICENSE)
 
+## 直接下载（免编译）
+
+- 最新正式版 Release：https://github.com/xxlittlebee/pftool/releases/latest
+- `pftool-1.0.0.exe` 直链：https://github.com/xxlittlebee/pftool/releases/download/v1.0.0/pftool-1.0.0.exe
+
 ## 系统支持与运行环境
 
 - **Windows 11**（完整支持无边框圆角、详细系统版本显示等特性）与 **Windows 10**（六个常用文件夹转移同样适用，Win11 专属的圆角属性会自动忽略）。在启动时通过 `RtlGetVersion` + 注册表自动识别系统版本、Build/UBR 与位数。
