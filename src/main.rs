@@ -114,6 +114,9 @@ impl PftApp {
         let session_log_path = core::logs_dir().ok().map(|d| d.join(format!("pftool-session-{}.txt", core::local_time_compact())));
         if let Some(p) = &session_log_path {
             let _ = core::append_log_line(p, &format!("=== pftool v{} 会话日志（启动于 {}）===", env!("CARGO_PKG_VERSION"), core::local_time_hms()));
+            if let Some(dir) = p.parent() {
+                core::prune_old_session_logs(dir, 30);
+            }
         }
         let raw_icon = pftool::icon::render_rgba(128);
         let icon_tex = cc.egui_ctx.load_texture(
@@ -1314,12 +1317,13 @@ impl PftApp {
                     };
                     ui.label(RichText::new(scope_text).size(12.0).color(TEXT_DARK));
                     ui.add_space(10.0);
-                    const GALLERY: [i32; 24] = [83, 74, 9, 54, 3, 4, 5, 6, 13, 16, 17, 18, 49, 50, 60, 61, 68, 72, 73, 76, 77, 81, 88, 91];
-                    for row in 0..3 {
+                    const GALLERY: [i32; 12] = [83, 74, 9, 54, 3, 4, 5, 13, 49, 60, 72, 91];
+                    for row in 0..2 {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            for col in 0..8 {
-                                let idx = GALLERY[row * 8 + col];
+                            ui.add_space(66.0);
+                            for col in 0..6 {
+                                let idx = GALLERY[row * 6 + col];
                                 let src = folder_icon::system_imageres_ref(idx);
                                 let selected = self.icon_source == src;
                                 let resp = ui.allocate_ui(egui::vec2(56.0, 56.0), |ui| {

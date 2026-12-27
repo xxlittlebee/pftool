@@ -713,6 +713,39 @@ pub fn append_log_line(path: &Path, line: &str) -> std::io::Result<()> {
     writeln!(f, "{}", line)
 }
 
+/// 挑出除最新 `keep` 份外待清理的会话日志路径（pftool-session-*.txt 普通文件）。
+/// 目录不可读返回空列表；不纳入目录、诊断导出或其他文件。
+fn stale_session_log_paths(dir: &Path, keep: usize) -> Vec<PathBuf> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Vec::new(),
+    };
+    let mut logs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("pftool-session-") || !name.ends_with(".txt") {
+            continue;
+        }
+        // 文件名内嵌 YYYYmmdd-HHMMSS 时间戳，按名字典升序即时间先后顺序，不依赖可被改动的 mtime
+        logs.push((name, entry.path()));
+    }
+    logs.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_count = logs.len().saturating_sub(keep);
+    logs.into_iter().take(drop_count).map(|(_, p)| p).collect()
+}
+
+/// 仅保留目录下最新 `keep` 份本工具会话日志，返回删除成功的份数。
+/// 尽力删除、不阻塞启动：单个文件删除失败或被杀软拦截时静默忽略。
+pub fn prune_old_session_logs(dir: &Path, keep: usize) -> usize {
+    stale_session_log_paths(dir, keep).into_iter()
+        .filter(|p| fs::remove_file(p).is_ok())
+        .count()
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetVolumeInformationW(
@@ -1066,6 +1099,36 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("pft-tests")
             .join(format!("pft_test_{}_{}_{}", tag, std::process::id(), nanos))
+    }
+
+    #[test]
+    fn prune_old_session_logs_keeps_newest_and_ignores_other_files() {
+        let base = temp_root("log_prune");
+        fs::create_dir_all(&base).unwrap();
+        for i in 1..=35u32 {
+            let p = base.join(format!("pftool-session-20260101-0000{:02}.txt", i));
+            fs::write(&p, format!("line {}", i)).unwrap();
+        }
+        fs::write(base.join("other.log"), b"keep").unwrap();
+        fs::write(base.join("pftool-diag-export.txt"), b"keep").unwrap();
+        fs::create_dir_all(base.join("pftool-session-dir.txt")).unwrap();
+
+        let stale = stale_session_log_paths(&base, 30);
+        assert_eq!(stale.len(), 5, "应恰好挑出最旧的 5 份会话日志");
+        for i in 1..=5u32 {
+            assert_eq!(stale[(i - 1) as usize], base.join(format!("pftool-session-20260101-0000{:02}.txt", i)));
+        }
+        assert!(stale_session_log_paths(&base.join("missing-dir"), 30).is_empty());
+
+        assert_eq!(prune_old_session_logs(&base, 30), 5);
+        // 最新 30 份与所有非会话日志、同名前缀目录必须原样保留
+        // （最旧 5 份不硬断言文件已消失：本机杀软可能对 remove_file 做拦截/延迟删除）
+        for i in 6..=35u32 {
+            assert!(base.join(format!("pftool-session-20260101-0000{:02}.txt", i)).exists(), "第 {} 份最新日志被误删", i);
+        }
+        assert!(base.join("other.log").exists() && base.join("pftool-diag-export.txt").exists());
+        assert!(base.join("pftool-session-dir.txt").is_dir());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
