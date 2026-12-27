@@ -9,6 +9,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -36,6 +37,8 @@ enum BgEvent {
     Progress(f32),
     Done { ok: usize, fail: usize, summary: String },
     PathsRefreshed(Vec<Option<String>>),
+    SizeOne { epoch: u64, index: usize, size: Option<u64> },
+    MergeScanDone { token: u64, items: Vec<core::TargetMergeInfo> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,7 +51,7 @@ struct LogItem {
     color: Color32,
 }
 
-const APP_RELEASE_DATE: &str = "2026-12-25";
+const APP_RELEASE_DATE: &str = "2026-12-27";
 
 struct PftApp {
     specs: Vec<core::FolderSpec>,
@@ -75,6 +78,19 @@ struct PftApp {
     icon_tex_cache: HashMap<String, egui::TextureHandle>,
     dwm_init: bool,
     icon_tex: egui::TextureHandle,
+    initial_paths: std::collections::BTreeMap<String, PathBuf>,
+    exe_on_desktop: bool,
+    orig_sizes: Vec<Option<u64>>,
+    size_epoch: Arc<AtomicU64>,
+    target_overrides: Option<Vec<String>>,
+    merge_scan: Option<Vec<core::TargetMergeInfo>>,
+    merge_scan_busy: bool,
+    merge_scan_token: u64,
+    merge_scan_key: String,
+    confirm_overwrite_ok: bool,
+    session_log_path: Option<PathBuf>,
+    session_log_full: Vec<String>,
+    root_stat_cache: (String, Option<u64>, Option<String>, std::time::Instant),
 }
 
 impl PftApp {
@@ -95,6 +111,10 @@ impl PftApp {
         let base_root = base.to_string_lossy().to_string();
 
         let (tx, rx) = channel();
+        let session_log_path = core::logs_dir().ok().map(|d| d.join(format!("pftool-session-{}.txt", core::local_time_compact())));
+        if let Some(p) = &session_log_path {
+            let _ = core::append_log_line(p, &format!("=== pftool v{} 会话日志（启动于 {}）===", env!("CARGO_PKG_VERSION"), core::local_time_hms()));
+        }
         let raw_icon = pftool::icon::render_rgba(128);
         let icon_tex = cc.egui_ctx.load_texture(
             "pft_app_icon",
@@ -126,21 +146,107 @@ impl PftApp {
             icon_tex_cache: HashMap::new(),
             dwm_init: false,
             icon_tex,
+            initial_paths: std::collections::BTreeMap::new(),
+            exe_on_desktop: false,
+            orig_sizes: vec![None; 6],
+            size_epoch: Arc::new(AtomicU64::new(0)),
+            target_overrides: None,
+            merge_scan: None,
+            merge_scan_busy: false,
+            merge_scan_token: 0,
+            merge_scan_key: String::new(),
+            confirm_overwrite_ok: false,
+            session_log_path,
+            session_log_full: Vec::new(),
+            root_stat_cache: (String::new(), None, None, std::time::Instant::now()),
         };
+        if let Some(exe_path) = std::env::current_exe().ok() {
+            if let Some(Some(desk)) = app.current.get(0) {
+                app.exe_on_desktop = core::is_exe_on_desktop(&exe_path, std::path::Path::new(desk));
+            }
+            match core::load_or_init_initial_backup(&exe_path, &app.current) {
+                Ok((map, created)) => {
+                    app.initial_paths = map;
+                    if created {
+                        app.push_log("已在软件同目录记录首次运行原始路径（pftool.ini），以后「恢复 Windows 默认」会优先按这份最初位置填回。", TEXT_MUTED);
+                    }
+                }
+                Err(e) => {
+                    app.push_log(format!("首次原始路径备份写入失败（不影响转移，恢复默认时回退 Windows 默认位置）：{}", e), AMBER);
+                }
+            }
+        }
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        if core::all_paths_on_non_system_drive(&app.current, &sys_drive) {
+            app.push_log("经检测，当前六个个人文件夹均已在非系统盘，存放位置安全，无需重复转移。", GREEN);
+        }
+        if app.exe_on_desktop {
+            app.push_log("注意：程序当前放在桌面运行，桌面转移可能导致文件不完整，建议退出后移到 D 盘目录再运行。", AMBER);
+        }
+        app.start_size_calc();
         if let Some(existing) = app
-            .current_personal_root()
+            .raw_personal_root()
             .and_then(|p| folder_icon::get_folder_icon(&p))
         {
             app.icon_source = existing;
         }
         app.push_log("已加载六个常用文件夹，默认全部勾选（基于系统 Known Folder 接口）。", ACCENT);
+        // OneDrive 重定向提醒（仅日志提示，不打扰界面）
+        let od_labels: Vec<&str> = app.specs.iter().zip(app.current.iter()).filter_map(|(s, c)| {
+            let v = c.as_ref()?;
+            if core::is_onedrive_path(v) { Some(s.label) } else { None }
+        }).collect();
+        if !od_labels.is_empty() {
+            app.push_log(format!("注意：{} 当前路径位于 OneDrive 下。迁移前请先在 OneDrive 设置里查看/处理「文件夹备份」重定向关系，避免两边抢改路径。", od_labels.join("、")), AMBER);
+        }
+        // 启动异常轻检查：系统当前目录不存在或为空（O(1) 只看首个目录项），而上次迁移前旧路径仍有内容时提示
+        let prev_map = core::read_previous_paths();
+        let anomaly_labels: Vec<&str> = app.specs.iter().enumerate().filter_map(|(i, s)| {
+            let cur = PathBuf::from(app.current.get(i)?.as_ref()?);
+            let cur_missing_or_empty = !cur.exists() || std::fs::read_dir(&cur).ok().and_then(|mut r| r.next()).is_none();
+            if !cur_missing_or_empty { return None; }
+            let old = prev_map.get(s.key)?;
+            let old_has_data = old.is_dir() && std::fs::read_dir(old).ok().and_then(|mut r| r.next()).is_some();
+            if old_has_data { Some(s.label) } else { None }
+        }).collect();
+        if !anomaly_labels.is_empty() {
+            app.push_log(format!("异常提示：{} 的系统当前文件夹不存在或是空目录，但上次迁移前的旧目录里还有内容；如需找回可点下方「恢复上次位置」查看（不会自动执行）。", anomaly_labels.join("、")), AMBER);
+        }
         app
     }
 
     fn push_log(&mut self, text: impl Into<String>, color: Color32) {
-        self.logs.push(LogItem { text: text.into(), color });
+        let t = text.into();
+        let stamped = format!("[{}] {}", core::local_time_hms(), t);
+        self.session_log_full.push(stamped.clone());
+        if self.session_log_full.len() > 20_000 {
+            let excess = self.session_log_full.len() - 20_000;
+            self.session_log_full.drain(0..excess);
+        }
+        if let Some(p) = &self.session_log_path {
+            let _ = core::append_log_line(p, &stamped);
+        }
+        self.logs.push(LogItem { text: t, color });
         if self.logs.len() > 500 {
             self.logs.drain(0..self.logs.len() - 500);
+        }
+    }
+
+    /// 双击路径框：打开框内显示的文件夹；若路径不存在或不是目录，则打开「此电脑」。
+    fn open_path_in_explorer(&mut self, raw: &str) {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let t = raw.trim();
+        let p = PathBuf::from(t);
+        let mut cmd = Command::new("explorer.exe");
+        if !t.is_empty() && p.is_dir() {
+            cmd.arg(&p);
+            let msg = format!("已在资源管理器中打开：{}", p.display());
+            let _ = cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            self.push_log(msg, TEXT_MUTED);
+        } else {
+            cmd.arg("shell:MyComputerFolder");
+            let _ = cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            self.push_log("该路径当前不存在，已为你打开「此电脑」。", AMBER);
         }
     }
 
@@ -172,8 +278,8 @@ impl PftApp {
         Some(tex)
     }
 
-    /// 当前电脑实际设置的个人文件夹根目录：取当前文档路径（或桌面路径）的父目录（如 D:\Personal）。
-    fn current_personal_root(&self) -> Option<PathBuf> {
+    /// 仅用于启动时只读读取当前根目录现有图标（宽松父目录提取，不做写操作）。
+    fn raw_personal_root(&self) -> Option<PathBuf> {
         for idx in [1usize, 0usize] {
             if let Some(Some(p)) = self.current.get(idx) {
                 if let Some(parent) = std::path::Path::new(p).parent() {
@@ -184,17 +290,21 @@ impl PftApp {
         None
     }
 
-    /// 图标/显示名的作用目录：固定为当前电脑设置的个人文件夹根目录（绝不改上方未迁移的地址，也不改下方六个子文件夹本身）。
-    fn icon_target_dirs(&self) -> Vec<PathBuf> {
-        self.current_personal_root().into_iter().collect()
+    /// 校验六个文件夹是否同属一个安全独立的个人根目录（与迁移后自动加图标共用 core::unified_personal_root）。
+    fn current_personal_root(&self) -> Result<PathBuf, String> {
+        core::unified_personal_root(&self.current)
+    }
+
+    /// 图标/显示名的作用目录：仅在校验通过的统一独立个人根目录上执行，绝不改用户主目录或系统目录。
+    fn icon_target_dirs(&self) -> Result<Vec<PathBuf>, String> {
+        self.current_personal_root().map(|p| vec![p])
     }
 
     fn apply_selected_icon(&mut self) {
-        let targets = self.icon_target_dirs();
-        if targets.is_empty() {
-            self.push_log("未能读取当前个人文件夹根目录，请先点「刷新路径」后重试。", AMBER);
-            return;
-        }
+        let targets = match self.icon_target_dirs() {
+            Ok(t) => t,
+            Err(reason) => { self.push_log(reason, AMBER); return; }
+        };
         let mode = "当前电脑设置的个人文件夹根目录";
         let mut ok = 0usize;
         let mut fail = 0usize;
@@ -217,11 +327,10 @@ impl PftApp {
     }
 
     fn clear_selected_icon(&mut self) {
-        let targets = self.icon_target_dirs();
-        if targets.is_empty() {
-            self.push_log("没有可恢复默认图标的目标文件夹。", AMBER);
-            return;
-        }
+        let targets = match self.icon_target_dirs() {
+            Ok(t) => t,
+            Err(reason) => { self.push_log(reason, AMBER); return; }
+        };
         for dir in &targets {
             match folder_icon::clear_folder_icon(dir) {
                 Ok(()) => self.push_log(format!("已恢复 {} 的默认系统文件夹图标。", dir.display()), TEXT_MUTED),
@@ -236,7 +345,10 @@ impl PftApp {
             self.push_log("请先输入想显示的文件夹名称（只改显示名，不改真实目录名）。", AMBER);
             return;
         }
-        let targets = self.icon_target_dirs();
+        let targets = match self.icon_target_dirs() {
+            Ok(t) => t,
+            Err(reason) => { self.push_log(reason, AMBER); return; }
+        };
         for dir in &targets {
             match folder_icon::set_folder_display_name(dir, &name) {
                 Ok(()) => self.push_log(format!("已把 {} 的显示名称改为「{}」（磁盘真实目录名与路径均未改变）。", dir.display(), name), GREEN),
@@ -246,7 +358,10 @@ impl PftApp {
     }
 
     fn clear_display_name(&mut self) {
-        let targets = self.icon_target_dirs();
+        let targets = match self.icon_target_dirs() {
+            Ok(t) => t,
+            Err(reason) => { self.push_log(reason, AMBER); return; }
+        };
         for dir in &targets {
             match folder_icon::clear_folder_display_name(dir) {
                 Ok(()) => self.push_log(format!("已恢复 {} 的默认显示名称（未改动真实目录）。", dir.display()), TEXT_MUTED),
@@ -262,6 +377,19 @@ impl PftApp {
                 BgEvent::Log(t, c) => self.push_log(t, c),
                 BgEvent::Progress(p) => self.progress = p,
                 BgEvent::PathsRefreshed(p) => refreshed = Some(p),
+                BgEvent::SizeOne { epoch, index, size } => {
+                    if epoch == self.size_epoch.load(Ordering::Relaxed) && index < self.orig_sizes.len() {
+                        self.orig_sizes[index] = size;
+                        ctx.request_repaint();
+                    }
+                }
+                BgEvent::MergeScanDone { token, items } => {
+                    if token == self.merge_scan_token {
+                        self.merge_scan = Some(items);
+                        self.merge_scan_busy = false;
+                        ctx.request_repaint();
+                    }
+                }
                 BgEvent::Done { ok, fail, summary } => {
                     self.running = false;
                     self.progress = 1.0;
@@ -273,22 +401,149 @@ impl PftApp {
         }
         if let Some(p) = refreshed {
             self.current = p;
+            self.start_size_calc();
         }
         if self.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
+    /// 单个后台线程按顺序遍历六个目录（避免多线程抢同一磁盘目录索引拖慢大目录），算完一个回填一个；刷新时保留旧数字不闪空。
+    fn start_size_calc(&mut self) {
+        let epoch = self.size_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let dirs: Vec<Option<PathBuf>> = self.current.iter().map(|c| c.as_ref().map(PathBuf::from)).collect();
+        let tx = self.tx.clone();
+        let ctx = self.ctx_handle.clone();
+        thread::spawn(move || {
+            for (i, dir) in dirs.into_iter().enumerate() {
+                let size = match dir {
+                    Some(d) if d.is_dir() => Some(core::dir_size_lenient(&d)),
+                    Some(_) => Some(0),
+                    None => None,
+                };
+                let _ = tx.send(BgEvent::SizeOne { epoch, index: i, size });
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn refresh_paths(&mut self) {
+        self.target_overrides = None;
         self.current = self
             .specs
             .iter()
             .map(|s| core::current_path(s).ok().map(|p| p.to_string_lossy().to_string()))
             .collect();
         self.push_log("已刷新当前系统路径。", TEXT_MUTED);
+        self.start_size_calc();
+    }
+
+    fn start_merge_scan(&mut self) {
+        let token = self.merge_scan_token.wrapping_add(1);
+        self.merge_scan_token = token;
+        self.merge_scan = None;
+        self.confirm_overwrite_ok = false;
+        if !self.move_files {
+            self.merge_scan_busy = false;
+            self.merge_scan_key = String::new();
+            return;
+        }
+        self.merge_scan_busy = true;
+        let derived = self.derived_targets();
+        self.merge_scan_key = core::merge_scan_key(self.move_files, &self.selected, &derived);
+        // 排除本次会自动跳过的“目标与当前位置一致”项，避免无意义的同名核对提示
+        let jobs: Vec<(String, PathBuf, PathBuf)> = (0..6).filter(|&i| self.selected[i]).filter_map(|i| {
+            let src = PathBuf::from(self.current[i].as_ref()?);
+            let dst = PathBuf::from(&derived[i]);
+            if core::same_folder_path(&src, &dst) { return None; }
+            Some((self.specs[i].label.to_string(), src, dst))
+        }).collect();
+        let tx = self.tx.clone();
+        let ctx = self.ctx_handle.clone();
+        thread::spawn(move || {
+            let items: Vec<core::TargetMergeInfo> = jobs.into_iter().map(|(l, s, d)| core::inspect_target_merge(&l, &s, &d)).collect();
+            let _ = tx.send(BgEvent::MergeScanDone { token, items });
+            ctx.request_repaint();
+        });
+    }
+
+    fn restore_last_positions(&mut self) {
+        let map = core::read_previous_paths();
+        if map.is_empty() {
+            self.push_log("暂无上次迁移前的路径记录（previous_paths.tsv 为空；只有本软件成功改过系统指向后才会自动记录）。", AMBER);
+            return;
+        }
+        let fallback = self.derived_targets();
+        let mut ov = Vec::new();
+        let (mut loaded, mut no_rec, mut nonexist) = (0usize, 0usize, 0usize);
+        let mut parents: Option<PathBuf> = None;
+        let mut uniform_parent = true;
+        for (i, s) in self.specs.iter().enumerate() {
+            if let Some(p) = map.get(s.key) {
+                loaded += 1;
+                if !p.exists() { nonexist += 1; }
+                if let Some(par) = p.parent() {
+                    match &parents {
+                        None => parents = Some(par.to_path_buf()),
+                        Some(r) if r.to_string_lossy().eq_ignore_ascii_case(&par.to_string_lossy()) => {}
+                        Some(_) => uniform_parent = false,
+                    }
+                } else { uniform_parent = false; }
+                ov.push(p.to_string_lossy().to_string());
+            } else {
+                no_rec += 1;
+                ov.push(fallback[i].clone());
+                uniform_parent = false;
+            }
+        }
+        self.target_overrides = Some(ov);
+        self.root_touched = true;
+        if uniform_parent {
+            if let Some(par) = parents { self.base_root = par.to_string_lossy().to_string(); }
+        }
+        let mode_note = if self.move_files { "当前已开启「转移现有文件」，执行会把当前数据搬回旧目录并核对清源" } else { "当前关闭了「转移现有文件」，执行只会把系统指向改回旧位置、不搬动文件" };
+        self.push_log(format!("已从上次迁移前记录预填 {} 项（无记录保留原目标 {} 项，记录目录当前不存在 {} 项）。{}；{}。尚未执行，请核对卡片目标后再点「开始转移所选」。", loaded, no_rec, nonexist, mode_note, if uniform_parent { "六项同属一个父目录" } else { "各旧路径不在同一父目录，已按逐项目标预填；改动上方根目录框会恢复按根目录统一生成" }), ACCENT);
+    }
+
+    fn export_diagnostics(&mut self) {
+        let out_dir = match core::logs_dir() {
+            Ok(d) => d,
+            Err(e) => { self.push_log(format!("导出诊断文件失败：{}", e), RED); return; }
+        };
+        let out_path = out_dir.join(format!("pftool-diagnostics-{}.txt", core::local_time_compact()));
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pftool.exe"));
+        let ini_text = exe_path.parent().map(|d| d.join("pftool.ini")).and_then(|p| std::fs::read(&p).ok())
+            .map(|b| core::decode_text_bytes(&b)).unwrap_or_else(|| "（未读取到 pftool.ini）".into());
+        let ini_short: String = ini_text.chars().take(20000).collect();
+        let derived = self.derived_targets();
+        let mut paths_txt = String::new();
+        for (i, s) in self.specs.iter().enumerate() {
+            paths_txt.push_str(&format!("- {}（{}）：当前系统路径 = {} | 界面预填目标 = {} | 本次勾选 = {}\n",
+                s.label, s.key, self.current[i].clone().unwrap_or_else(|| "读取失败".into()), derived[i], if self.selected[i] { "是" } else { "否" }));
+        }
+        let prev_txt = {
+            let m = core::read_previous_paths();
+            if m.is_empty() { "（暂无记录）".into() } else { m.iter().map(|(k, v)| format!("{}\t{}", k, v.display())).collect::<Vec<_>>().join("\n") }
+        };
+        let session_log_path = self.session_log_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "无".into());
+        let report = format!(
+            "pftool 诊断报告 v{}\n生成时间戳：{}\n系统信息：{}\n程序路径：{}\n目标根目录框：{}\n「转移现有文件」勾选：{}\n自动会话日志文件：{}\n\n【六个当前系统路径与界面目标】\n{}\n【previous_paths.tsv 上次迁移前记录】\n{}\n\n【pftool.ini 内容】\n{}\n【本次会话完整日志】\n{}\n",
+            env!("CARGO_PKG_VERSION"), core::local_time_compact(), self.subtitle, exe_path.display(), self.base_root,
+            if self.move_files { "是" } else { "否" }, session_log_path, paths_txt, prev_txt, ini_short, self.session_log_full.join("\n")
+        );
+        match core::write_bytes_atomic(&out_path, report.as_bytes()) {
+            Ok(()) => {
+                self.push_log(format!("已导出诊断报告：{}（已打开所在目录并选中文件，可直接发送）", out_path.display()), GREEN);
+                let _ = Command::new("explorer.exe").arg(format!("/select,{}", out_path.display())).spawn();
+            }
+            Err(e) => self.push_log(format!("写入诊断报告失败：{}", e), RED),
+        }
     }
 
     fn derived_targets(&self) -> Vec<String> {
+        if let Some(ov) = &self.target_overrides {
+            if ov.len() == 6 { return ov.clone(); }
+        }
         let root = self.base_root.trim();
         if root.is_empty() {
             return self.specs.iter().map(|_| String::new()).collect();
@@ -324,13 +579,18 @@ impl PftApp {
         if self.running {
             return;
         }
-        if self.base_root.trim().is_empty() {
-            self.push_log("目标根目录为空，请先填写或点击「浏览…」选择目标根目录。", AMBER);
+        if self.base_root.trim().is_empty() && self.target_overrides.is_none() {
+            self.push_log("目标根目录为空且没有逐项目标预填，请先填写或点击「浏览…」选择目标根目录。", AMBER);
             return;
         }
         let chosen: Vec<usize> = (0..6).filter(|&i| self.selected[i]).collect();
         if chosen.is_empty() {
             self.push_log("未勾选任何文件夹，操作已取消。", AMBER);
+            return;
+        }
+        let derived_pre = self.derived_targets();
+        if chosen.iter().any(|&i| derived_pre[i].trim().is_empty()) {
+            self.push_log("存在空的逐项目标路径，已拒绝执行（未做任何改动）。", AMBER);
             return;
         }
         self.running = true;
@@ -342,9 +602,10 @@ impl PftApp {
         let specs: Vec<core::FolderSpec> = chosen.iter().map(|&i| self.specs[i].clone_spec()).collect();
         let derived = self.derived_targets();
         let targets: Vec<PathBuf> = chosen.iter().map(|&i| PathBuf::from(&derived[i])).collect();
+        let root_for_check: Option<PathBuf> = if self.target_overrides.is_some() { None } else { Some(PathBuf::from(self.base_root.trim())) };
         let move_files = self.move_files;
-        let icon_job: Option<(PathBuf, String)> = if self.custom_root_icon {
-            Some((PathBuf::from(self.base_root.trim()), self.icon_source.clone()))
+        let icon_job: Option<String> = if self.custom_root_icon {
+            Some(self.icon_source.clone())
         } else {
             None
         };
@@ -353,29 +614,49 @@ impl PftApp {
 
         thread::spawn(move || {
             core::init_com();
+            // 拓扑级防错：目标根目录落在任一源目录内部、或某项目标落进其它源目录内部时整批拦截（零改动）
+            let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for (idx, s) in specs.iter().enumerate() {
+                if let Ok(src) = core::current_path(s) { pairs.push((src, targets[idx].clone())); }
+            }
+            if let Some(msg) = core::cross_nesting_error(root_for_check.as_deref(), &pairs) {
+                let _ = tx.send(BgEvent::Log(format!("[整批拦截] {}", msg), RED));
+                let all_now: Vec<Option<String>> = core::specs().iter().map(|s| core::current_path(s).ok().map(|p| p.to_string_lossy().to_string())).collect();
+                let _ = tx.send(BgEvent::PathsRefreshed(all_now));
+                let _ = tx.send(BgEvent::Done { ok: 0, fail: specs.len(), summary: format!("已整批拦截，未改动任何文件或系统指向：\n\n{}\n\n目标根目录与源目录交叉嵌套属于配置错误，请换一个独立目录后重试。", msg) });
+                return;
+            }
+            let mut passed: Vec<(core::FolderSpec, PathBuf)> = Vec::new();
             let mut preflight_errs = Vec::new();
             for (s, t) in specs.iter().zip(targets.iter()) {
-                if let Err(e) = core::preflight(s, t, move_files) {
-                    let msg = format!("[预检拦截] {}：{}", s.label, e);
-                    let _ = tx.send(BgEvent::Log(msg.clone(), RED));
-                    preflight_errs.push(msg);
+                match core::preflight(s, t, move_files) {
+                    Ok(_) => passed.push((s.clone_spec(), t.clone())),
+                    Err(e) => {
+                        let log_msg = format!("[预检跳过] {}：{}（只跳过这一项，其余通过项继续）", s.label, e);
+                        let _ = tx.send(BgEvent::Log(log_msg, AMBER));
+                        preflight_errs.push(format!("⊘ {}：预检未通过已跳过（{}）", s.label, e));
+                    }
                 }
             }
-            if !preflight_errs.is_empty() {
+            if passed.is_empty() {
                 let _ = tx.send(BgEvent::Done {
                     ok: 0,
                     fail: preflight_errs.len(),
-                    summary: format!("预检未通过，未做任何修改：\n\n{}", preflight_errs.join("\n")),
+                    summary: format!("所有勾选项均未通过预检，本次未做任何修改：\n\n{}", preflight_errs.join("\n")),
                 });
                 ctx.request_repaint();
                 return;
             }
+            let skipped_count = preflight_errs.len();
+            if skipped_count > 0 {
+                let _ = tx.send(BgEvent::Log(format!("{} 项未通过预检已跳过，其余 {} 项继续安全转移…", skipped_count, passed.len()), AMBER));
+            }
 
-            let total = specs.len();
+            let total = passed.len();
             let mut ok = 0usize;
             let mut fail = 0usize;
-            let mut lines = Vec::new();
-            for (idx, (s, t)) in specs.iter().zip(targets.iter()).enumerate() {
+            let mut lines = preflight_errs;
+            for (idx, (s, t)) in passed.iter().enumerate() {
                 let dst = t.clone();
                 let tx_log = tx.clone();
                 let ctx_log = ctx.clone();
@@ -400,18 +681,23 @@ impl PftApp {
                 ctx.request_repaint();
             }
             core::notify_shell_changed();
+            // 预检跳过的项也计入未成功数，保证结果汇总数字准确且图标应用保持保守策略
+            let fail = fail + skipped_count;
             let all_now: Vec<Option<String>> = core::specs().iter().map(|s| core::current_path(s).ok().map(|p| p.to_string_lossy().to_string())).collect();
-            if let Some((fallback_root, src)) = icon_job {
+            core::notify_paths_changed(&all_now);
+            if let Some(src) = icon_job {
                 if fail == 0 && ok > 0 {
-                    let new_root = all_now.get(1).and_then(|o| o.as_ref()).and_then(|p| PathBuf::from(p).parent().map(|x| x.to_path_buf()))
-                        .or_else(|| all_now.get(0).and_then(|o| o.as_ref()).and_then(|p| PathBuf::from(p).parent().map(|x| x.to_path_buf())))
-                        .unwrap_or(fallback_root);
-                    match folder_icon::set_folder_icon(&new_root, &src) {
-                        Ok(()) => {
-                            let _ = tx.send(BgEvent::Log(format!("[图标] 迁移完成，已给新个人根目录 {} 应用 {}（随转移一并执行）", new_root.display(), folder_icon::short_icon_label(&src)), GREEN));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(BgEvent::Log(format!("[图标] 给新个人根目录设置图标失败：{}", e), RED));
+                    match core::unified_personal_root(&all_now) {
+                        Ok(new_root) => match folder_icon::set_folder_icon(&new_root, &src) {
+                            Ok(()) => {
+                                let _ = tx.send(BgEvent::Log(format!("[图标] 迁移完成，已给新个人根目录 {} 应用 {}（随转移一并执行）", new_root.display(), folder_icon::short_icon_label(&src)), GREEN));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgEvent::Log(format!("[图标] 给新个人根目录设置图标失败：{}", e), RED));
+                            }
+                        },
+                        Err(reason) => {
+                            let _ = tx.send(BgEvent::Log(format!("[图标] 已跳过自动应用图标：{}（仅部分迁移时不会加到旧目录；可全部整理好后手动点「应用」补上）。", reason), AMBER));
                         }
                     }
                 } else {
@@ -512,6 +798,12 @@ fn card_frame() -> egui::Frame {
 impl eframe::App for PftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        // 运行期间拦截系统关窗请求（Alt+F4、任务栏关闭等），自定义 × 按钮也在下方单独拦截
+        if self.running && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.push_log("正在转移处理中，为防止中断造成目录状态不一致，本次已阻止关闭窗口；请等迁移完成后再关闭。", AMBER);
+            ctx.request_repaint();
+        }
         if !self.dwm_init {
             self.dwm_init = true;
             apply_rounded_corners();
@@ -619,7 +911,11 @@ impl eframe::App for PftApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 if close_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if self.running {
+                        self.push_log("正在转移处理中，窗口暂时锁定不能关闭（防止改名与系统改指向之间中断）；完成后即可正常关闭。", AMBER);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -630,6 +926,26 @@ impl eframe::App for PftApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("目标根目录").size(14.0).strong());
                         ui.label(RichText::new("将生成 Desktop 等 6 个英文子目录；选定路径后下方勾选行显示目标位置").size(12.0).color(TEXT_MUTED));
+                        // 右侧空白区放目标盘文件系统与剩余空间提示（不改变行高和下方控件位置）
+                        if !self.base_root.trim().is_empty() {
+                            let root_s = self.base_root.trim().to_string();
+                            if self.root_stat_cache.0 != root_s || self.root_stat_cache.3.elapsed().as_secs() >= 3 {
+                                let root_p = PathBuf::from(&root_s);
+                                let q = core::drive_root_of(&root_p).unwrap_or(root_p);
+                                let free = core::free_bytes(&q).ok();
+                                let fsname = core::volume_fs_name(&q);
+                                self.root_stat_cache = (root_s, free, fsname, std::time::Instant::now());
+                            }
+                            let free_s = self.root_stat_cache.1.map(core::format_bytes).unwrap_or_else(|| "读取失败".into());
+                            let fs_s = self.root_stat_cache.2.clone().unwrap_or_else(|| "盘".into());
+                            let non_ntfs = self.root_stat_cache.2.as_deref().map(|f| f != "NTFS").unwrap_or(false);
+                            let vals: Vec<u64> = (0..6).filter(|&i| self.selected[i]).filter_map(|i| self.orig_sizes[i]).collect();
+                            let need_s = if vals.is_empty() { String::new() } else { format!(" · 源约 {}", core::format_size_mb_gb(vals.iter().sum())) };
+                            let hint = format!("{} · 可用 {}{}", fs_s, free_s, need_s);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(hint).size(11.0).color(if non_ntfs { AMBER } else { TEXT_MUTED }));
+                            });
+                        }
                     });
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
@@ -639,6 +955,7 @@ impl eframe::App for PftApp {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.base_root).desired_width(edit_w).font(egui::FontId::proportional(13.5)).min_size(egui::vec2(edit_w, 32.0)).vertical_align(egui::Align::Center));
                             if r.changed() {
                                 self.root_touched = true;
+                                self.target_overrides = None;
                             }
                             if r.lost_focus() {
                                 self.sync_root_icon_state();
@@ -648,6 +965,7 @@ impl eframe::App for PftApp {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.base_root = dir.to_string_lossy().to_string();
                                     self.root_touched = true;
+                                    self.target_overrides = None;
                                     self.sync_root_icon_state();
                                 }
                             }
@@ -664,7 +982,7 @@ impl eframe::App for PftApp {
                         let cy = rr.center().y;
                         // 复选框：与下方卡片相同的 20x20 定位方式
                         let cb_r = egui::Rect::from_center_size(egui::pos2(rr.left() + 10.0, cy), egui::vec2(20.0, 20.0));
-                        ui.allocate_ui_at_rect(cb_r, |ui| {
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cb_r), |ui| {
                             ui.add_enabled_ui(!self.running, |ui| {
                                 ui.checkbox(&mut self.custom_root_icon, "")
                                     .on_hover_text("作用于当前个人根目录：勾选时点「应用」连同图标一起改（开始转移全部成功后也自动给新根目录加图标）；不勾选时只改名称框里的显示名");
@@ -685,7 +1003,7 @@ impl eframe::App for PftApp {
                         }
                         // 名称输入框：与中线对齐
                         let name_rect = egui::Rect::from_center_size(egui::pos2(rr.left() + 64.0 + 105.0, cy), egui::vec2(210.0, 30.0));
-                        ui.allocate_ui_at_rect(name_rect, |ui| {
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(name_rect), |ui| {
                             ui.add_enabled_ui(!self.running, |ui| {
                                 ui.set_width(210.0);
                                 ui.add(egui::TextEdit::singleline(&mut self.display_name_input).desired_width(210.0).min_size(egui::vec2(210.0, 30.0)).vertical_align(egui::Align::Center))
@@ -712,7 +1030,7 @@ impl eframe::App for PftApp {
                         }
                         // 灰色小字备注（与中线对齐）
                         let tip_rect = egui::Rect::from_min_size(egui::pos2(btn_rect.right() + 12.0, cy - 9.0), egui::vec2(540.0, 18.0));
-                        ui.allocate_ui_at_rect(tip_rect, |ui| {
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tip_rect), |ui| {
                             ui.label(RichText::new("作用于当前个人根目录：勾图标连图标一起改，不勾只改显示名").size(11.5).color(TEXT_MUTED))
                                 .on_hover_text("始终作用于当前电脑已生效的个人文件夹根目录（如 D:\\Personal），不动上方待迁移地址、也不动下方六个子文件夹；点图标块可换样式或单独恢复默认。");
                         });
@@ -723,6 +1041,7 @@ impl eframe::App for PftApp {
 
                 // 双列（2 列 × 3 行）紧凑文件夹卡片：每格仅显示读出的当前系统路径
                 let derived = self.derived_targets();
+                let mut pending_open: Option<String> = None;
                 for row in 0..3 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -742,7 +1061,7 @@ impl eframe::App for PftApp {
 
                                     // 勾选框
                                     let cb_r = egui::Rect::from_center_size(egui::pos2(rr.left() + 10.0, cy), egui::vec2(20.0, 20.0));
-                                    ui.allocate_ui_at_rect(cb_r, |ui| {
+                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cb_r), |ui| {
                                         ui.add_enabled_ui(!self.running, |ui| { ui.checkbox(&mut self.selected[i], ""); });
                                     });
 
@@ -759,17 +1078,19 @@ impl eframe::App for PftApp {
 
                                     // 文件夹名称（中文 + 英文），与左侧原生图标留出 9px 间距
                                     let name_x = rr.left() + 68.0;
-                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 18.0), egui::vec2(66.0, 20.0)), |ui| {
+                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy - 18.0), egui::vec2(66.0, 20.0))), |ui| {
                                         ui.label(RichText::new(self.specs[i].label).size(14.0).strong());
                                     });
-                                    ui.allocate_ui_at_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(66.0, 16.0)), |ui| {
+                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(name_x, cy + 2.0), egui::vec2(66.0, 16.0))), |ui| {
                                         ui.label(RichText::new(self.specs[i].folder_name).size(10.0).color(TEXT_MUTED));
                                     });
 
-                                    // 路径框：未选目标前显示当前系统位置；上方选定路径后，已勾选行实时显示目标位置
+                                    // 路径框：未选目标前显示当前系统位置；上方选定路径后，已勾选行实时显示目标位置；尾部留出一列显示原始大小
                                     let box_x = rr.left() + 138.0;
                                     let box_w = (rr.right() - 6.0 - box_x).max(150.0);
-                                    let cur_box = egui::Rect::from_center_size(egui::pos2(box_x + box_w / 2.0, cy), egui::vec2(box_w, 30.0));
+                                    let size_col_w = 72.0;
+                                    let edit_w = (box_w - size_col_w).max(110.0);
+                                    let cur_box = egui::Rect::from_center_size(egui::pos2(box_x + edit_w / 2.0, cy), egui::vec2(edit_w, 30.0));
                                     ui.painter().rect_filled(cur_box, 7.0, Color32::from_rgb(0xF8, 0xFA, 0xFC));
                                     ui.painter().rect_stroke(cur_box, 7.0, Stroke::new(1.0, BORDER));
                                     let show_target = self.root_touched && self.selected[i] && !derived[i].is_empty();
@@ -780,6 +1101,7 @@ impl eframe::App for PftApp {
                                         (cur_full.clone(), if self.selected[i] { TEXT_DARK } else { TEXT_MUTED })
                                     };
                                     let clip_painter = ui.painter().with_clip_rect(cur_box.shrink2(egui::vec2(8.0, 0.0)));
+                                    let open_target = txt.clone();
                                     clip_painter.text(
                                         egui::pos2(cur_box.left() + 9.0, cur_box.center().y),
                                         egui::Align2::LEFT_CENTER,
@@ -788,18 +1110,40 @@ impl eframe::App for PftApp {
                                         col,
                                     );
 
-                                    // 悬停路径框可查看完整当前位置与目标位置
+                                    // 双击路径框直接打开对应目录；悬停提示完整当前位置与目标位置
                                     let tgt_tip = if derived[i].is_empty() {
                                         "（请先在上方填写目标根目录）".to_string()
                                     } else {
                                         derived[i].clone()
                                     };
-                                    ui.interact(cur_box, egui::Id::new(("cur_path_box", i)), egui::Sense::hover())
-                                        .on_hover_text(format!("当前系统位置：{}\n迁移后目标：{}", cur_full, tgt_tip));
+                                    let box_resp = ui.interact(cur_box, egui::Id::new(("cur_path_box", i)), egui::Sense::click())
+                                        .on_hover_text(format!("双击在资源管理器中打开此框路径（不存在则打开「此电脑」）\n当前系统位置：{}\n迁移后目标：{}", cur_full, tgt_tip));
+                                    if box_resp.double_clicked() {
+                                        pending_open = Some(open_target);
+                                    }
+
+                                    // 每行尾部：原始文件体积（最小 MB、1 GB 以上用 GB，超过 10 GB 红色标出）
+                                    let (size_txt, size_color) = match self.orig_sizes.get(i).copied().flatten() {
+                                        Some(n) => (core::format_size_mb_gb(n), if core::size_over_10gb(n) { RED } else { TEXT_MUTED }),
+                                        None => ("…".to_string(), TEXT_MUTED),
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(rr.right() - 12.0, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        size_txt,
+                                        egui::FontId::proportional(11.0),
+                                        size_color,
+                                    );
+                                    let size_r = egui::Rect::from_min_max(egui::pos2(cur_box.right() + 2.0, cur_box.top()), egui::pos2(rr.right() - 8.0, cur_box.bottom()));
+                                    ui.interact(size_r, egui::Id::new(("orig_size_label", i)), egui::Sense::hover())
+                                        .on_hover_text("当前文件夹原始体积（后台统计，不含快捷方式与联接点）\n最小单位 MB、达到 1 GB 用 GB；超过 10 GB 以红色提示体积较大");
                                 });
                         }
                     });
                     ui.add_space(6.0);
+                }
+                if let Some(p) = pending_open {
+                    self.open_path_in_explorer(&p);
                 }
 
                 ui.add_space(2.0);
@@ -822,23 +1166,44 @@ impl eframe::App for PftApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("开始转移后会在确认弹窗中逐项列出目标路径").size(11.5).color(TEXT_MUTED));
+                        if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复上次位置").size(11.5).color(ACCENT)).frame(false)).on_hover_text("按 previous_paths.tsv 记录把上次迁移前的路径填回（支持各项目录不在同一父目录）；只预填不执行，改上方根目录框会清除这份预填").clicked() {
+                            self.restore_last_positions();
+                        }
+                        ui.label(RichText::new("仅预填不执行").size(11.0).color(TEXT_MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let count = self.selected.iter().filter(|&&b| b).count();
                             let main_btn = egui::Button::new(RichText::new(format!("开始转移所选 ({})", count)).size(14.0).strong().color(Color32::WHITE))
                                 .fill(if self.running { TEXT_MUTED } else { ACCENT })
                                 .rounding(9.0)
                                 .min_size(egui::vec2(160.0, 36.0));
-                            if ui.add_enabled(!self.running && !self.base_root.trim().is_empty(), main_btn).on_hover_text("执行完整预检，预检有任何问题都不会动文件").clicked() {
+                            if ui.add_enabled(!self.running && (!self.base_root.trim().is_empty() || self.target_overrides.is_some()), main_btn).on_hover_text("逐项预检：未通过项单独跳过并在结果中列出，其余继续；全部未通过则不动任何文件").clicked() {
                                 self.confirm = Some(ConfirmKind::Transfer);
+                                self.start_merge_scan();
                             }
-                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(12.5).color(TEXT_DARK)).min_size(egui::vec2(132.0, 36.0)).rounding(9.0)).on_hover_text("只把下方勾选行的地址框改为 Windows 默认位置，暂不执行；确认后点右侧「开始转移所选」统一改回").clicked() {
-                                if let Ok(d0) = core::default_windows_path(&self.specs[0]) {
-                                    if let Some(parent) = d0.parent() {
-                                        self.base_root = parent.to_string_lossy().to_string();
-                                        self.root_touched = true;
-                                        self.push_log(format!("已把默认位置填入下方地址框（目标根目录 {}），尚未做任何修改；确认后点击「开始转移所选」执行改回。", self.base_root), ACCENT);
-                                    }
+                            if ui.add_enabled(!self.running, egui::Button::new(RichText::new("恢复 Windows 默认").size(12.5).color(TEXT_DARK)).min_size(egui::vec2(132.0, 36.0)).rounding(9.0)).on_hover_text("优先恢复软件首次运行时记录的最初位置（软件旁 pftool.ini），无记录项回退 Windows 默认；只填地址框暂不执行，确认后点「开始转移所选」").clicked() {
+                                self.target_overrides = None;
+                                let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pftool.exe"));
+                                let map = match core::load_or_init_initial_backup(&exe_path, &self.current) {
+                                    Ok((m, _)) => m,
+                                    Err(_) => self.initial_paths.clone(),
+                                };
+                                self.initial_paths = map.clone();
+                                let (paths, fallback_n) = core::resolve_restore_paths(&map);
+                                let names: Vec<&str> = self.specs.iter().map(|s| s.folder_name).collect();
+                                let root_opt = core::shared_parent_root(&paths, &names);
+                                let is_uniform = root_opt.is_some();
+                                let parent_dir = root_opt.or_else(|| core::default_windows_path(&self.specs[0]).ok().and_then(|d0| d0.parent().map(|p| p.to_path_buf())));
+                                if let Some(parent) = parent_dir {
+                                    self.base_root = parent.to_string_lossy().to_string();
+                                    self.root_touched = true;
+                                    let msg = if !is_uniform {
+                                        format!("最初记录的各项路径不在同一父目录（非统一布局），单目标根目录框无法逐项精确还原；已改为填入 Windows 默认位置（目标根目录 {}，六项全部按默认目录生成），尚未做任何修改；确认后点击「开始转移所选」执行改回。", self.base_root)
+                                    } else if fallback_n == 0 {
+                                        format!("已按首次运行记录的原始位置（pftool.ini）填入地址框（目标根目录 {}），尚未做任何修改；确认后点击「开始转移所选」执行改回。", self.base_root)
+                                    } else {
+                                        format!("已把恢复位置填入地址框（目标根目录 {}，其中 {} 项因无首次记录回退为 Windows 默认位置），尚未做任何修改；确认后点击「开始转移所选」执行改回。", self.base_root, fallback_n)
+                                    };
+                                    self.push_log(msg, ACCENT);
                                 }
                             }
                             if ui.add_enabled(!self.running, egui::Button::new(RichText::new("重启资源管理器").size(12.0).color(AMBER)).min_size(egui::vec2(110.0, 36.0)).rounding(9.0)).clicked() {
@@ -868,6 +1233,9 @@ impl eframe::App for PftApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(egui::Button::new(RichText::new("清空").size(11.0).color(Color32::from_rgb(0xCB, 0xD5, 0xE1))).fill(Color32::from_rgb(0x1E, 0x29, 0x3B)).rounding(6.0)).clicked() {
                                     self.logs.clear();
+                                }
+                                if ui.add(egui::Button::new(RichText::new("导出诊断").size(11.0).color(Color32::from_rgb(0x93, 0xC5, 0xFD))).fill(Color32::from_rgb(0x1E, 0x29, 0x3B)).rounding(6.0)).on_hover_text("导出包含系统版本、六个当前路径、pftool.ini、路径记录与本次完整日志的 txt 文件，并自动打开所在目录；每次会话日志也会自动存盘").clicked() {
+                                    self.export_diagnostics();
                                 }
                             });
                         });
@@ -899,11 +1267,30 @@ impl eframe::App for PftApp {
 
 impl PftApp {
     fn show_modals(&mut self, ctx: &egui::Context) {
+        if self.confirm.is_some() {
+            if !self.move_files {
+                self.merge_scan = None;
+                self.merge_scan_busy = false;
+            } else {
+                let cur_t = self.derived_targets();
+                let cur_key = core::merge_scan_key(self.move_files, &self.selected, &cur_t);
+                if cur_key != self.merge_scan_key {
+                    self.start_merge_scan();
+                }
+            }
+        }
+
         if self.confirm.is_some() || self.result_popup.is_some() || self.show_about || self.show_icon_picker {
-            // 半透明遮罩
-            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("pft_dim"));
+            // 半透明遮罩：占住全屏并吞掉鼠标点击/拖拽/悬停，背景像素配色不变，弹窗在 Foreground 层不受影响
             let screen = ctx.screen_rect();
-            ctx.layer_painter(layer).rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 90));
+            egui::Area::new(egui::Id::new("pft_modal_shield"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 90));
+                });
         }
 
         if self.show_icon_picker {
@@ -917,9 +1304,12 @@ impl PftApp {
                 .default_width(620.0)
                 .frame(egui::Frame::none().fill(Color32::WHITE).stroke(Stroke::new(1.0, BORDER)).rounding(14.0).inner_margin(egui::Margin::symmetric(20.0, 18.0)))
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("点击格子选择图标（不立即修改文件），再点下方「立即应用图标」只改图标；点图标块也可快速换样式。").size(12.0).color(TEXT_MUTED));
+                    ui.label(RichText::new("点击格子选择图标（不立即修改文件），再点下方「应用图标」只改图标；点图标块也可快速换样式。").size(12.0).color(TEXT_MUTED));
                     let scope_text = {
-                        let r = self.current_personal_root().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "读取失败".into());
+                        let r = match self.current_personal_root() {
+                            Ok(p) => p.to_string_lossy().to_string(),
+                            Err(_) => "受保护限制：当前无统一的独立个人根目录，应用时将跳过".into(),
+                        };
                         format!("目标文件夹（当前电脑设置的个人文件夹根目录）：{}", r)
                     };
                     ui.label(RichText::new(scope_text).size(12.0).color(TEXT_DARK));
@@ -952,43 +1342,37 @@ impl PftApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("用推荐图标 (#09)").size(12.0)).min_size(egui::vec2(132.0, 32.0)).rounding(8.0)).clicked() {
+                        if ui.add_sized([132.0, 32.0], egui::Button::new(RichText::new("用推荐图标 (#09)").size(12.0)).rounding(8.0)).clicked() {
                             self.icon_source = folder_icon::recommended_icon_ref();
                         }
-                        if ui.add(egui::Button::new(RichText::new("浏览 .ico 图标文件…").size(12.0)).min_size(egui::vec2(140.0, 32.0)).rounding(8.0)).clicked() {
+                        if ui.add_sized([140.0, 32.0], egui::Button::new(RichText::new("浏览 .ico 图标文件…").size(12.0)).rounding(8.0)).clicked() {
                             if let Some(p) = rfd::FileDialog::new().add_filter("Windows 图标", &["ico"]).pick_file() {
                                 self.icon_source = format!("{},0", p.to_string_lossy());
                             }
                         }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("立即应用图标").color(Color32::WHITE).strong()).fill(ACCENT).rounding(8.0).min_size(egui::vec2(124.0, 34.0)))
+                        if ui.add_sized([124.0, 32.0], egui::Button::new(RichText::new("应用图标").color(Color32::from_rgb(0x1D, 0x4E, 0xD8)).size(12.5)).rounding(8.0))
                             .on_hover_text("只给目标文件夹设置当前选中的图标，不移动任何文件夹")
                             .clicked()
                         {
                             self.apply_selected_icon();
                         }
-                        if ui.add(egui::Button::new(RichText::new("恢复默认图标").size(12.5)).min_size(egui::vec2(112.0, 34.0)).rounding(8.0))
+                        if ui.add_sized([112.0, 32.0], egui::Button::new(RichText::new("恢复默认图标").size(12.0)).rounding(8.0))
                             .on_hover_text("清除目标文件夹的自定义图标、恢复系统默认图标，只改图标不动位置")
                             .clicked()
                         {
                             self.clear_selected_icon();
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("关闭").color(Color32::WHITE).strong()).fill(ACCENT).rounding(8.0).min_size(egui::vec2(88.0, 32.0))).clicked() {
-                                self.show_icon_picker = false;
-                            }
-                        });
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.label(RichText::new("自定义显示名称（只改资源管理器里显示的字，如 Desktop 显示成「桌面」，真实目录名与路径不变）：").size(12.0).color(TEXT_MUTED));
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.display_name_input).desired_width(260.0).hint_text("输入显示名称，例如 iceshell"));
-                        if ui.add(egui::Button::new(RichText::new("应用名称").size(12.0)).min_size(egui::vec2(96.0, 30.0)).rounding(8.0)).clicked() {
+                        ui.allocate_ui(egui::vec2(280.0, 32.0), |ui| {
+                            ui.add_sized([280.0, 32.0], egui::TextEdit::singleline(&mut self.display_name_input).vertical_align(egui::Align::Center).hint_text("输入显示名称，例如 iceshell"));
+                        });
+                        if ui.add_sized([124.0, 32.0], egui::Button::new(RichText::new("应用名称").color(Color32::from_rgb(0x1D, 0x4E, 0xD8)).size(12.5)).rounding(8.0)).clicked() {
                             self.apply_display_name();
                         }
-                        if ui.add(egui::Button::new(RichText::new("恢复默认名称").size(12.0)).min_size(egui::vec2(112.0, 30.0)).rounding(8.0)).clicked() {
+                        if ui.add_sized([112.0, 32.0], egui::Button::new(RichText::new("恢复默认名称").size(12.0)).rounding(8.0)).clicked() {
                             self.clear_display_name();
                         }
                     });
@@ -1078,10 +1462,39 @@ impl PftApp {
                     ui.set_max_width(520.0);
                     match kind {
                         ConfirmKind::Transfer => {
-                            ui.label(RichText::new("执行顺序：整批预检 → 复制/准备文件 → 写系统指向并读回核对 → 成功后清源。").size(12.5).color(TEXT_MUTED));
-                            ui.label(RichText::new("任何一项预检失败都会整批拦截；单项目改指向失败不会删除源文件。").size(12.5).color(GREEN));
+                            ui.label(RichText::new("执行顺序：逐项预检 → 复制/准备文件 → 完整性核对 → 写系统指向并读回核对 → 确认后清源。").size(12.5).color(TEXT_MUTED));
+                            ui.label(RichText::new("逐项预检：未通过项单独跳过并列出，其余继续；全部未过或目标跨源嵌套则不动任何文件。").size(12.5).color(GREEN));
+                            if self.exe_on_desktop && self.selected[0] {
+                                ui.label(RichText::new("注意：程序当前放在桌面运行，桌面转移可能不完整，建议退出后把软件移到 D 盘目录再运行。").size(12.0).color(AMBER));
+                            }
+                            let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+                            let chosen_cur: Vec<Option<String>> = (0..6).filter(|&i| self.selected[i]).map(|i| self.current[i].clone()).collect();
+                            if core::all_paths_on_non_system_drive(&chosen_cur, &sys_drive) {
+                                ui.label(RichText::new("当前勾选项均已位于非系统盘（存放位置安全）；目标与当前一致的项目会自动跳过。").size(12.0).color(GREEN));
+                            }
                             if self.custom_root_icon {
                                 ui.label(RichText::new(format!("已勾选自定义图标：所选项目全部转移成功后，自动给新个人根目录应用 {}。", folder_icon::short_icon_label(&self.icon_source))).size(12.0).color(ACCENT));
+                            }
+                            if !self.move_files {
+                                ui.label(RichText::new("仅修改系统指向，不搬动文件、不写入目标，不会发生覆盖。").size(12.0).color(TEXT_MUTED));
+                            } else if self.merge_scan_busy {
+                                ui.label(RichText::new("正在后台扫描目标目录的合并/覆盖情况…（可随时点「取消」，结果出来前「确认执行」暂不可用）").size(12.0).color(ACCENT));
+                            } else if let Some(infos) = &self.merge_scan {
+                                let shown: Vec<&core::TargetMergeInfo> = infos.iter().filter(|m| m.dst_exists).collect();
+                                if !shown.is_empty() {
+                                    ui.add_space(4.0);
+                                    for m in &shown {
+                                        if m.same_name_total == 0 {
+                                            ui.label(RichText::new(format!("• {}：目标已存在（内含 {} 个文件），没有同名文件，将直接并入。", m.label, m.dst_files_total)).size(12.0).color(TEXT_MUTED));
+                                        } else {
+                                            ui.label(RichText::new(format!("• {}：目标已有 {} 个文件；同名 {} 个（{} 个将被写入，{} 个同大小待内容核对）", m.label, m.dst_files_total, m.same_name_total, m.overwrite_candidates, m.same_size_time)).size(12.0).color(AMBER));
+                                        }
+                                    }
+                                    ui.label(RichText::new("合并说明：同名且大小或时间不同的文件会被源写入；同名同大小同时间的文件执行时会做内容哈希核对，若内容不同会拦下该项、绝不删源；与当前位置一致的项目自动跳过、不参与统计。").size(11.5).color(TEXT_MUTED));
+                                    if infos.iter().any(|m| m.overwrite_candidates > 0) {
+                                        ui.checkbox(&mut self.confirm_overwrite_ok, RichText::new("我已了解会合并并覆盖同名文件，重要数据已备份").size(12.5).color(TEXT_DARK));
+                                    }
+                                }
                             }
                             ui.add_space(6.0);
                             for i in 0..6 {
@@ -1094,8 +1507,11 @@ impl PftApp {
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
+                        let need_warn = self.move_files && self.merge_scan.as_ref().map(|v| v.iter().any(|m| m.overwrite_candidates > 0)).unwrap_or(false);
+                        let scan_ready = !self.move_files || (self.merge_scan.is_some() && !self.merge_scan_busy);
+                        let can_run = scan_ready && (!need_warn || self.confirm_overwrite_ok);
                         let ok_btn = egui::Button::new(RichText::new("确认执行").color(Color32::WHITE).strong()).fill(ACCENT).rounding(8.0).min_size(egui::vec2(110.0, 34.0));
-                        if ui.add(ok_btn).clicked() {
+                        if ui.add_enabled(can_run, ok_btn).on_hover_text(if self.move_files && (self.merge_scan_busy || self.merge_scan.is_none()) { "正在统计目标覆盖情况" } else if need_warn && !self.confirm_overwrite_ok { "请先勾选上方覆盖风险确认项" } else { "确认后开始执行" }).clicked() {
                             action = Some(true);
                         }
                         if ui.add(egui::Button::new("取消").min_size(egui::vec2(88.0, 34.0)).rounding(8.0)).clicked() {
@@ -1105,6 +1521,9 @@ impl PftApp {
                 });
             if let Some(yes) = action {
                 self.confirm = None;
+                self.merge_scan = None;
+                self.merge_scan_busy = false;
+                self.merge_scan_token = self.merge_scan_token.wrapping_add(1);
                 if yes {
                     match kind {
                         ConfirmKind::Transfer => self.start_worker(),
@@ -1260,7 +1679,7 @@ fn make_icon() -> Arc<egui::IconData> {
 
 fn apply_rounded_corners() {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId};
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -1329,6 +1748,7 @@ fn initial_center_logical() -> (f32, f32) {
 }
 
 fn main() -> eframe::Result<()> {
+    core::init_com();
     let (init_x, init_y) = initial_center_logical();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

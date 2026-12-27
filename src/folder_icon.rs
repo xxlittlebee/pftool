@@ -49,11 +49,15 @@ fn expand_icon_env(s: &str) -> String {
 pub fn to_portable_icon_ref(source: &str) -> String {
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let prefix = format!("{}\\", sysroot.trim_end_matches('\\'));
-    if source.len() > prefix.len() && source[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-        format!("%SystemRoot%\\{}", &source[prefix.len()..])
-    } else {
-        source.to_string()
+    // 用安全切片避免前缀字节数落在多字节中文字符内部时 panic（如 D:\我的图标\a.ico,0）
+    if let Some(head) = source.get(..prefix.len()) {
+        if source.len() > prefix.len() && head.eq_ignore_ascii_case(&prefix) {
+            if let Some(rest) = source.get(prefix.len()..) {
+                return format!("%SystemRoot%\\{}", rest);
+            }
+        }
     }
+    source.to_string()
 }
 
 /// 图标源格式为 "路径,索引"（例如 ...\imageres.dll,83），也允许直接传 .ico 路径；内部展开 %SystemRoot%。
@@ -138,26 +142,26 @@ fn desktop_ini_path(folder: &Path) -> PathBuf {
 
 fn read_ini_text(path: &Path) -> String {
     let Ok(bytes) = fs::read(path) else { return String::new() };
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u16s: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&u16s)
-    } else {
-        String::from_utf8_lossy(&bytes).to_string()
-    }
+    crate::core::decode_text_bytes(&bytes)
 }
 
 fn write_ini_text(path: &Path, text: &str) -> Result<(), String> {
+    // 原子 rename 覆盖前先把旧文件清成普通属性（隐藏/系统/只读属性会导致 Windows 拒绝覆盖）
+    if path.exists() {
+        let wp = wide_null(&path.to_string_lossy());
+        unsafe { SetFileAttributesW(wp.as_ptr(), 0x80); }
+    }
     let norm = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    if norm.is_ascii() {
-        fs::write(path, norm.as_bytes()).map_err(|e| format!("写入 desktop.ini 失败：{}", e))?;
+    let bytes: Vec<u8> = if norm.is_ascii() {
+        norm.into_bytes()
     } else {
         let mut buf = vec![0xFF, 0xFE];
         for u in norm.encode_utf16() {
             buf.extend_from_slice(&u.to_le_bytes());
         }
-        fs::write(path, buf).map_err(|e| format!("写入 desktop.ini 失败：{}", e))?;
-    }
-    Ok(())
+        buf
+    };
+    crate::core::write_bytes_atomic(path, &bytes).map_err(|e| format!("写入 desktop.ini 失败：{}", e))
 }
 
 fn is_icon_key_line(line: &str) -> bool {
@@ -266,8 +270,13 @@ fn get_name_line(text: &str) -> String {
 }
 
 fn name_backup_file() -> Result<PathBuf, String> {
-    let base = std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA")?;
-    let dir = PathBuf::from(base).join("pftool");
+    let dir = match std::env::var_os("PFT_NAME_BACKUP_DIR") {
+        Some(custom) => PathBuf::from(custom),
+        None => {
+            let base = std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA")?;
+            PathBuf::from(base).join("pftool")
+        }
+    };
     fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败：{}", e))?;
     Ok(dir.join("display_name_backup.tsv"))
 }
@@ -282,7 +291,7 @@ fn read_name_backups() -> Vec<(String, String)> {
 fn write_name_backups(items: &[(String, String)]) -> Result<(), String> {
     let f = name_backup_file()?;
     let body: String = items.iter().map(|(k, v)| format!("{}\t{}\n", k, v)).collect();
-    fs::write(f, body).map_err(|e| format!("写入名称备份失败：{}", e))
+    crate::core::write_bytes_atomic(&f, body.as_bytes()).map_err(|e| format!("写入名称备份失败：{}", e))
 }
 
 pub fn set_folder_display_name(folder: &Path, name: &str) -> Result<(), String> {
@@ -343,6 +352,15 @@ pub fn clear_folder_display_name(folder: &Path) -> Result<(), String> {
         } else {
             apply_ini(folder, Some(&format!("{}\r\n", stripped.trim_end())))?;
         }
+        // 若只剩图标配置则继续保留只读标记；若 ini 已清空则去掉只读标记，恢复普通目录属性
+        let wpath = wide_null(&folder.to_string_lossy());
+        unsafe {
+            let cur = GetFileAttributesW(wpath.as_ptr());
+            if cur != u32::MAX {
+                let next = if non_header { cur | FILE_ATTRIBUTE_READONLY } else { cur & !FILE_ATTRIBUTE_READONLY };
+                SetFileAttributesW(wpath.as_ptr(), next);
+            }
+        }
     }
     notify_name_changed(folder);
     Ok(())
@@ -386,10 +404,12 @@ pub fn clear_folder_icon(folder: &Path) -> Result<(), String> {
         return Err(format!("目标文件夹不存在：{}", folder.display()));
     }
     let ini_path = desktop_ini_path(folder);
+    let mut keep_readonly_flag = false;
     if ini_path.exists() {
         let old = read_ini_text(&ini_path);
         let stripped = strip_icon_lines(&old);
-        if stripped.trim().is_empty() || ini_has_only_empty_shellclassinfo(&stripped) {
+        keep_readonly_flag = !stripped.trim().is_empty() && !ini_has_only_empty_shellclassinfo(&stripped);
+        if !keep_readonly_flag {
             apply_ini(folder, None)?;
         } else {
             apply_ini(folder, Some(&format!("{}\r\n", stripped)))?;
@@ -399,7 +419,9 @@ pub fn clear_folder_icon(folder: &Path) -> Result<(), String> {
     unsafe {
         let cur = GetFileAttributesW(wpath.as_ptr());
         if cur != u32::MAX {
-            SetFileAttributesW(wpath.as_ptr(), cur & !FILE_ATTRIBUTE_READONLY);
+            // 若仍保留 LocalizedResourceName 等 desktop.ini 配置，必须保留只读标记让 Explorer 继续读取
+            let next = if keep_readonly_flag { cur | FILE_ATTRIBUTE_READONLY } else { cur & !FILE_ATTRIBUTE_READONLY };
+            SetFileAttributesW(wpath.as_ptr(), next);
         }
     }
     notify_folder_changed(folder);
@@ -440,5 +462,48 @@ mod tests {
         assert!(s.contains("IconResource="));
         assert!(s.contains("InfoTip=hi"));
         assert_eq!(get_name_line(src), "LocalizedResourceName=iceshell");
+    }
+
+    #[test]
+    fn portable_icon_ref_never_panics_on_multibyte_boundary() {
+        assert_eq!(to_portable_icon_ref("D:\\我的图标\\a.ico,0"), "D:\\我的图标\\a.ico,0");
+        assert_eq!(to_portable_icon_ref("D:\\图\\标\\x.ico"), "D:\\图\\标\\x.ico");
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let src = format!("{}\\System32\\imageres.dll,9", sysroot.trim_end_matches('\\'));
+        assert_eq!(to_portable_icon_ref(&src), "%SystemRoot%\\System32\\imageres.dll,9");
+    }
+
+    #[test]
+    fn clear_icon_keeps_name_and_readonly_flag_and_gbk_ini_readable() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("pft-tests")
+            .join(format!("pft_icon_flag_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        let bak_dir = dir.join("bak");
+        std::env::set_var("PFT_NAME_BACKUP_DIR", &bak_dir);
+
+        // 先放入一份 GBK(ANSI) 编码的 desktop.ini，验证读取不误伤中文
+        fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]\r\nInfoTip=\xD6\xD0\xCE\xC4\r\n").unwrap();
+        assert!(read_ini_text(&dir.join("desktop.ini")).contains("InfoTip=中文"));
+        // 用覆盖写重置 ini（部分安全软件会拦截删除却返回成功，覆盖写最可靠）
+        write_ini_text(&dir.join("desktop.ini"), "[.ShellClassInfo]\r\n").unwrap();
+        assert!(!read_ini_text(&dir.join("desktop.ini")).contains("InfoTip"));
+
+        set_folder_display_name(&dir, "测试名").unwrap();
+        set_folder_icon(&dir, "C:\\Windows\\System32\\imageres.dll,9").unwrap();
+        clear_folder_icon(&dir).unwrap();
+        let left = read_ini_text(&dir.join("desktop.ini"));
+        assert!(left.contains("LocalizedResourceName=测试名"), "只清图标时名称必须保留：{}", left);
+        assert!(parse_icon_from_desktop_ini(&left).is_none());
+        let w = wide_null(&dir.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        assert_ne!(attrs & FILE_ATTRIBUTE_READONLY, 0, "仍有名称配置时保留只读标记");
+
+        clear_folder_display_name(&dir).unwrap();
+        let attrs2 = unsafe { GetFileAttributesW(w.as_ptr()) };
+        assert_eq!(attrs2 & FILE_ATTRIBUTE_READONLY, 0, "全部清完后恢复普通目录属性");
+        std::env::remove_var("PFT_NAME_BACKUP_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
