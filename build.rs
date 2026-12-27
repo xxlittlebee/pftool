@@ -36,28 +36,6 @@ fn write_ico(path: &PathBuf) {
     fs::write(path, ico).expect("write generated icon");
 }
 
-#[cfg(target_os = "windows")]
-fn short_path_no_space(path: &std::path::Path) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetShortPathNameW(lpszlongpath: *const u16, lpszshortpath: *mut u16, cchbuffer: u32) -> u32;
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut buf = [0u16; 1024];
-    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    if n == 0 || n as usize >= buf.len() {
-        return None;
-    }
-    let s = String::from_utf16_lossy(&buf[..n as usize]);
-    if s.contains(' ') { None } else { Some(s.replace('\\', "/")) }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn short_path_no_space(_path: &std::path::Path) -> Option<String> {
-    None
-}
-
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -71,11 +49,18 @@ fn main() {
 
     // windres prefers forward slashes inside quoted rc strings (handles spaces cleanly).
     let ico_rc = ico_path.to_string_lossy().replace('\\', "/");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.0".to_string());
+    let parts: Vec<u32> = pkg_ver.split('.').filter_map(|s| s.parse().ok()).collect();
+    let (ma, mi, pa) = (parts.first().copied().unwrap_or(1), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
+    let ver_csv = format!("{},{},{},0", ma, mi, pa);
+    let ver4 = format!("{}.{}.{}.0", ma, mi, pa);
+    let orig_name = format!("pftool-{}.exe", pkg_ver);
     let rc_text = format!(
         r#"1 ICON "{ico_rc}"
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION {ver_csv}
+PRODUCTVERSION {ver_csv}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -89,10 +74,10 @@ BEGIN
             VALUE "FileDescription", "个人文件夹转移工具"
             VALUE "ProductName", "个人文件夹转移工具"
             VALUE "InternalName", "PftTool"
-            VALUE "OriginalFilename", "pftool-1.0.0.exe"
+            VALUE "OriginalFilename", "{orig_name}"
             VALUE "Comments", "English Name: Personal Folder Transfer Tool"
-            VALUE "FileVersion", "1.0.0.0"
-            VALUE "ProductVersion", "1.0.0"
+            VALUE "FileVersion", "{ver4}"
+            VALUE "ProductVersion", "{ver4}"
             VALUE "CompanyName", "iceshell"
             VALUE "LegalCopyright", "Copyright (C) 2026 iceshell"
         END
@@ -107,36 +92,30 @@ END
     let rc_path = out_dir.join("app.rc");
     fs::write(&rc_path, rc_text).expect("write app.rc");
 
-    // Preferred: GNU windres. Since windres builds its preprocessor popen command
-    // without quoting paths, run it with OUT_DIR as cwd, pass a bare "app.rc" filename,
-    // and supply a tiny pass-through .cmd preprocessor via a space-free (8.3) path.
+    // Preferred: GNU windres. Our generated .rc contains no #include/#define macros, so the
+    // preprocessor only needs to pass the file text through. Use native findstr.exe (/v outputs
+    // all lines of a never-matching pattern) instead of a .cmd wrapper (windres spawns .cmd via
+    // CreateProcess which cannot execute batch files directly), and point TMP/TEMP to a scratch
+    // folder inside OUT_DIR so security software doesn't block temp writes in user TEMP dirs.
     let obj = out_dir.join("app_icon.o");
-    let mut pp_path = out_dir.join("pp.cmd");
-    fs::write(&pp_path, b"@echo off\r\nfor %%F in (%*) do set \"LAST=%%F\"\r\ntype \"%LAST%\"\r\n")
-        .expect("write pp.cmd");
-    let short_pp = short_path_no_space(&pp_path);
-    let pp_arg = match short_pp {
-        Some(p) => p,
-        None => {
-            // Fallback location without spaces in path.
-            let tmp_pp = std::env::temp_dir().join(format!("pft_pp_{}.cmd", std::process::id()));
-            if !tmp_pp.to_string_lossy().contains(' ') {
-                fs::copy(&pp_path, &tmp_pp).expect("copy pp.cmd to temp");
-                pp_path = tmp_pp;
-                pp_path.to_string_lossy().replace('\\', "/")
-            } else {
-                pp_path.to_string_lossy().replace('\\', "/")
-            }
-        }
-    };
+    let wtmp = out_dir.join("wtmp");
+    let _ = fs::create_dir_all(&wtmp);
+    let findstr = std::env::var("SystemRoot")
+        .map(|sr| format!("{}/System32/findstr.exe", sr.trim_end_matches('\\').replace('\\', "/")))
+        .unwrap_or_else(|_| "C:/Windows/System32/findstr.exe".to_string());
     let windres = Command::new("windres")
         .current_dir(&out_dir)
+        .env("TMP", &wtmp)
+        .env("TEMP", &wtmp)
         .arg("-c").arg("65001")
         .arg("-i").arg("app.rc")
         .arg("-o").arg(&obj)
         .args(["-O", "coff", "--use-temp-file"])
-        .arg(format!("--preprocessor={}", pp_arg))
+        .arg(format!("--preprocessor={}", findstr))
+        .arg("--preprocessor-arg=/v")
+        .arg("--preprocessor-arg=/c:PFT_NEVER_MATCH_9Z8X")
         .status();
+    let _ = fs::remove_dir_all(&wtmp);
     if let Ok(st) = windres {
         if st.success() {
             println!("cargo:rustc-link-arg={}", obj.display());
