@@ -1,3 +1,5 @@
 /target/
 /.cargo/
 *.exe
+/pftool.ini
+/build.cmd
