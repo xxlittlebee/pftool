@@ -54,7 +54,7 @@ struct LogItem {
     color: Color32,
 }
 
-const APP_RELEASE_DATE: &str = "2026-12-27";
+const APP_RELEASE_DATE: &str = "2026-12-28";
 
 struct PftApp {
     specs: Vec<core::FolderSpec>,
@@ -1004,6 +1004,9 @@ impl eframe::App for PftApp {
                         let icon_resp = ui.interact(br, ui.id().with("custom_row_icon_tile"), egui::Sense::click());
                         if icon_resp.on_hover_text("当前图标样式；点击可换其他图标或恢复默认图标/名称（会自动勾上图标复选框）").clicked() {
                             self.custom_root_icon = true;
+                            if !dialogs::ICON_GALLERY.iter().any(|&id| folder_icon::system_imageres_ref(id) == self.icon_source) {
+                                self.icon_source = folder_icon::recommended_icon_ref();
+                            }
                             self.show_icon_picker = true;
                         }
                         // 名称输入框：与中线对齐

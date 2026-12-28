@@ -1,6 +1,8 @@
 use super::*;
 use pftool::precheck;
 
+pub(super) const ICON_GALLERY: [i32; 9] = [3, 5, 54, 72, 74, 81, 83, 91, 179];
+
 impl PftApp {
     pub(super) fn show_modals(&mut self, ctx: &egui::Context) {
         if self.confirm.is_some() {
@@ -50,36 +52,30 @@ impl PftApp {
                     };
                     ui.label(RichText::new(scope_text).size(12.0).color(TEXT_DARK));
                     ui.add_space(10.0);
-                    const GALLERY: [i32; 12] = [83, 74, 9, 54, 3, 4, 5, 13, 49, 60, 72, 91];
-                    for row in 0..2 {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            ui.add_space(66.0);
-                            for col in 0..6 {
-                                let idx = GALLERY[row * 6 + col];
-                                let src = folder_icon::system_imageres_ref(idx);
-                                let selected = self.icon_source == src;
-                                let resp = ui.allocate_ui(egui::vec2(56.0, 56.0), |ui| {
-                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), egui::Sense::click());
-                                    ui.painter().rect_filled(r, 9.0, if selected { Color32::from_rgb(0xEF, 0xF6, 0xFF) } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) });
-                                    ui.painter().rect_stroke(r, 9.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { ACCENT } else { BORDER }));
-                                    if let Some(tex) = self.icon_texture_for(ui.ctx(), &src) {
-                                        let d = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), egui::vec2(30.0, 30.0));
-                                        ui.painter().image(tex.id(), d, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                                    }
-                                    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 10.0), egui::Align2::CENTER_CENTER, format!("#{idx}"), egui::FontId::proportional(10.5), if selected { ACCENT } else { TEXT_MUTED });
-                                    resp
-                                }).inner;
-                                if resp.clicked() {
-                                    self.icon_source = src;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for idx in ICON_GALLERY {
+                            let src = folder_icon::system_imageres_ref(idx);
+                            let selected = self.icon_source == src;
+                            let resp = ui.allocate_ui(egui::vec2(54.0, 56.0), |ui| {
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), egui::Sense::click());
+                                ui.painter().rect_filled(r, 9.0, if selected { Color32::from_rgb(0xEF, 0xF6, 0xFF) } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) });
+                                ui.painter().rect_stroke(r, 9.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { ACCENT } else { BORDER }));
+                                if let Some(tex) = self.icon_texture_for(ui.ctx(), &src) {
+                                    let d = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), egui::vec2(30.0, 30.0));
+                                    ui.painter().image(tex.id(), d, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                                 }
+                                ui.painter().text(egui::pos2(r.center().x, r.bottom() - 10.0), egui::Align2::CENTER_CENTER, format!("#{idx}"), egui::FontId::proportional(10.5), if selected { ACCENT } else { TEXT_MUTED });
+                                resp
+                            }).inner;
+                            if resp.clicked() {
+                                self.icon_source = src;
                             }
-                        });
-                        ui.add_space(4.0);
-                    }
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_sized([132.0, 32.0], egui::Button::new(RichText::new("用推荐图标 (#09)").size(12.0)).rounding(8.0)).clicked() {
+                        if ui.add_sized([132.0, 32.0], egui::Button::new(RichText::new("用推荐图标 (#179)").size(12.0)).rounding(8.0)).clicked() {
                             self.icon_source = folder_icon::recommended_icon_ref();
                         }
                         if ui.add_sized([140.0, 32.0], egui::Button::new(RichText::new("浏览 .ico 图标文件…").size(12.0)).rounding(8.0)).clicked() {

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, DIB_RGB_COLORS,
@@ -15,8 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::UI::Shell::{ExtractIconExW, SHChangeNotify, SHCNE_UPDATEITEM, SHCNE_UPDATEDIR, SHCNF_PATHW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL};
 
-/// 默认推荐图标：imageres.dll 正数顺位 #09（蓝绿渐变文件夹）。
-pub const RECOMMENDED_ICON_INDEX: i32 = 9;
+/// 默认推荐图标：imageres.dll 正数资源 ID #179（青绿色文件夹）。
+pub const RECOMMENDED_ICON_INDEX: i32 = 179;
 
 /// 主界面六个文件夹卡片各自对应的 Win11 原生图标资源 ID（顺序：桌面/文档/下载/图片/音乐/视频）。
 pub const CARD_ICON_RESOURCE_IDS: [i32; 6] = [183, 112, 184, 113, 108, 189];
@@ -145,11 +146,27 @@ fn read_ini_text(path: &Path) -> String {
     crate::core::decode_text_bytes(&bytes)
 }
 
+/// 遇到属性/文件写入拒绝访问时附加的排查提示（提醒杀毒信任区只管查杀扫描）。
+const AV_HINT: &str = "可能被火绒等安全软件拦截，请在主动防御/防勒索防护中放行本程序（仅加入杀毒信任区可能无效），或临时关闭防护后重试";
+
+fn last_error_text() -> String {
+    let code = unsafe { GetLastError() } as i32;
+    std::io::Error::from_raw_os_error(code).to_string()
+}
+
+fn set_attrs_checked(path: &Path, attrs: u32, action: &str) -> Result<(), String> {
+    let wp = wide_null(&path.to_string_lossy());
+    let ok = unsafe { SetFileAttributesW(wp.as_ptr(), attrs) };
+    if ok == 0 {
+        return Err(format!("{}（{}）失败：{}；{}", action, path.display(), last_error_text(), AV_HINT));
+    }
+    Ok(())
+}
+
 fn write_ini_text(path: &Path, text: &str) -> Result<(), String> {
     // 原子 rename 覆盖前先把旧文件清成普通属性（隐藏/系统/只读属性会导致 Windows 拒绝覆盖）
     if path.exists() {
-        let wp = wide_null(&path.to_string_lossy());
-        unsafe { SetFileAttributesW(wp.as_ptr(), 0x80); }
+        set_attrs_checked(path, 0x80, "清除 desktop.ini 原属性")?;
     }
     let norm = text.replace("\r\n", "\n").replace('\n', "\r\n");
     let bytes: Vec<u8> = if norm.is_ascii() {
@@ -161,7 +178,7 @@ fn write_ini_text(path: &Path, text: &str) -> Result<(), String> {
         }
         buf
     };
-    crate::core::write_bytes_atomic(path, &bytes).map_err(|e| format!("写入 desktop.ini 失败：{}", e))
+    crate::core::write_bytes_atomic(path, &bytes).map_err(|e| format!("写入 desktop.ini 失败：{}；{}", e, AV_HINT))
 }
 
 fn is_icon_key_line(line: &str) -> bool {
@@ -205,20 +222,15 @@ fn apply_ini(folder: &Path, content: Option<&str>) -> Result<(), String> {
     let ini = desktop_ini_path(folder);
     match content {
         Some(body) => {
-            // 先去掉只读/隐藏再写，避免写入被拒
-            unsafe { SetFileAttributesW(wide_null(&ini.to_string_lossy()).as_ptr(), 0x80) };
+            // write_ini_text 内部会先检查并清除原只读/隐藏属性后再原子写入
             write_ini_text(&ini, body)?;
             // 属性：隐藏 + 系统（0x2 | 0x4），让 Explorer 正常读取
-            unsafe {
-                if SetFileAttributesW(wide_null(&ini.to_string_lossy()).as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0 {
-                    return Err("设置 desktop.ini 系统隐藏属性失败".into());
-                }
-            }
+            set_attrs_checked(&ini, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM, "设置 desktop.ini 隐藏/系统属性")?;
         }
         None => {
             if ini.exists() {
-                unsafe { SetFileAttributesW(wide_null(&ini.to_string_lossy()).as_ptr(), 0x80) };
-                fs::remove_file(&ini).map_err(|e| format!("移除 desktop.ini 失败：{}", e))?;
+                set_attrs_checked(&ini, 0x80, "清除 desktop.ini 原属性")?;
+                fs::remove_file(&ini).map_err(|e| format!("移除 desktop.ini（{}）失败：{}；{}", ini.display(), e, AV_HINT))?;
             }
         }
     }
@@ -242,13 +254,23 @@ fn notify_name_changed(folder: &Path) {
     }
 }
 
-fn mark_folder_for_ini(folder: &Path) {
+fn set_folder_readonly_flag(folder: &Path, readonly: bool, action: &str) -> Result<(), String> {
     let wpath = wide_null(&folder.to_string_lossy());
     unsafe {
         let cur = GetFileAttributesW(wpath.as_ptr());
-        let next = if cur == u32::MAX { FILE_ATTRIBUTE_READONLY } else { cur | FILE_ATTRIBUTE_READONLY };
-        SetFileAttributesW(wpath.as_ptr(), next);
+        if cur == u32::MAX {
+            return Err(format!("{}（{}）失败：读取当前文件夹属性出错 {}；{}", action, folder.display(), last_error_text(), AV_HINT));
+        }
+        let next = if readonly { cur | FILE_ATTRIBUTE_READONLY } else { cur & !FILE_ATTRIBUTE_READONLY };
+        if SetFileAttributesW(wpath.as_ptr(), next) == 0 {
+            return Err(format!("{}（{}）失败：{}；{}", action, folder.display(), last_error_text(), AV_HINT));
+        }
     }
+    Ok(())
+}
+
+fn mark_folder_for_ini(folder: &Path) -> Result<(), String> {
+    set_folder_readonly_flag(folder, true, "设置文件夹只读标记")
 }
 
 // ---- 自定义显示名称（LocalizedResourceName）：只改资源管理器显示名，真实目录名与路径不变 ----
@@ -321,8 +343,9 @@ pub fn set_folder_display_name(folder: &Path, name: &str) -> Result<(), String> 
     }
     let body = format!("{}\r\nLocalizedResourceName={}\r\n", stripped.trim_end(), clean_name);
     apply_ini(folder, Some(&body))?;
-    mark_folder_for_ini(folder);
+    let ro_res = mark_folder_for_ini(folder);
     notify_name_changed(folder);
+    ro_res.map_err(|e| format!("desktop.ini 已写入，但{}", e))?;
     Ok(())
 }
 
@@ -353,16 +376,12 @@ pub fn clear_folder_display_name(folder: &Path) -> Result<(), String> {
             apply_ini(folder, Some(&format!("{}\r\n", stripped.trim_end())))?;
         }
         // 若只剩图标配置则继续保留只读标记；若 ini 已清空则去掉只读标记，恢复普通目录属性
-        let wpath = wide_null(&folder.to_string_lossy());
-        unsafe {
-            let cur = GetFileAttributesW(wpath.as_ptr());
-            if cur != u32::MAX {
-                let next = if non_header { cur | FILE_ATTRIBUTE_READONLY } else { cur & !FILE_ATTRIBUTE_READONLY };
-                SetFileAttributesW(wpath.as_ptr(), next);
-            }
-        }
+        let ro_res = set_folder_readonly_flag(folder, non_header, if non_header { "保留文件夹只读标记" } else { "清除文件夹只读标记" });
+        notify_name_changed(folder);
+        ro_res.map_err(|e| format!("desktop.ini 名称配置已更新，但{}", e))?;
+    } else {
+        notify_name_changed(folder);
     }
-    notify_name_changed(folder);
     Ok(())
 }
 
@@ -389,13 +408,9 @@ pub fn set_folder_icon(folder: &Path, icon_source: &str) -> Result<(), String> {
     let body = format!("{}\r\nIconResource={}\r\n", stripped.trim_end(), to_portable_icon_ref(icon_source.trim()));
     apply_ini(folder, Some(&body))?;
     // 文件夹只读位是 Explorer 识别 desktop.ini 自定义图标的标志（不影响日常新建/写入文件）
-    let wpath = wide_null(&folder.to_string_lossy());
-    unsafe {
-        let cur = GetFileAttributesW(wpath.as_ptr());
-        let next = if cur == u32::MAX { FILE_ATTRIBUTE_READONLY } else { cur | FILE_ATTRIBUTE_READONLY };
-        SetFileAttributesW(wpath.as_ptr(), next);
-    }
+    let ro_res = set_folder_readonly_flag(folder, true, "设置文件夹只读标记");
     notify_name_changed(folder);
+    ro_res.map_err(|e| format!("desktop.ini 已写入，但{}", e))?;
     Ok(())
 }
 
@@ -415,16 +430,10 @@ pub fn clear_folder_icon(folder: &Path) -> Result<(), String> {
             apply_ini(folder, Some(&format!("{}\r\n", stripped)))?;
         }
     }
-    let wpath = wide_null(&folder.to_string_lossy());
-    unsafe {
-        let cur = GetFileAttributesW(wpath.as_ptr());
-        if cur != u32::MAX {
-            // 若仍保留 LocalizedResourceName 等 desktop.ini 配置，必须保留只读标记让 Explorer 继续读取
-            let next = if keep_readonly_flag { cur | FILE_ATTRIBUTE_READONLY } else { cur & !FILE_ATTRIBUTE_READONLY };
-            SetFileAttributesW(wpath.as_ptr(), next);
-        }
-    }
+    // 若仍保留 LocalizedResourceName 等 desktop.ini 配置，必须保留只读标记让 Explorer 继续读取
+    let ro_res = set_folder_readonly_flag(folder, keep_readonly_flag, if keep_readonly_flag { "保留文件夹只读标记" } else { "清除文件夹只读标记" });
     notify_folder_changed(folder);
+    ro_res.map_err(|e| format!("desktop.ini 图标配置已更新，但{}", e))?;
     Ok(())
 }
 
