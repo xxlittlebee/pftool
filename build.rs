@@ -50,7 +50,7 @@ fn main() {
     // windres prefers forward slashes inside quoted rc strings (handles spaces cleanly).
     let ico_rc = ico_path.to_string_lossy().replace('\\', "/");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.0".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.5.0".to_string());
     let parts: Vec<u32> = pkg_ver.split('.').filter_map(|s| s.parse().ok()).collect();
     let (ma, mi, pa) = (parts.first().copied().unwrap_or(1), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
     let ver_csv = format!("{},{},{},0", ma, mi, pa);
@@ -121,6 +121,9 @@ END
             println!("cargo:rustc-link-arg={}", obj.display());
             return;
         }
+        eprintln!("windres exited unsuccessfully: {}", st);
+    } else if let Err(e) = windres {
+        eprintln!("failed to spawn windres: {}", e);
     }
 
     // Fallback: Windows SDK rc.exe (produces .res linked by MSVC link.exe).
